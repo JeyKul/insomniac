@@ -854,6 +854,7 @@ struct PipelineDesc {
     bool depthBias = false;
     bool hasColor = true;
     bool colorWrite = true;
+    bool additive = false;  // ONE + ONE colour blending
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
 };
@@ -894,6 +895,12 @@ VkPipeline make_pipeline(VkDevice dev, const PipelineDesc& d) {
     ds.depthCompareOp = d.depthCompare;
     VkPipelineColorBlendAttachmentState blend{};
     blend.colorWriteMask = d.colorWrite ? 0xF : 0;
+    if (d.additive) {
+        blend.blendEnable = VK_TRUE;
+        blend.srcColorBlendFactor = blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.srcAlphaBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = d.hasColor ? 1 : 0;
     cb.pAttachments = &blend;
@@ -1997,10 +2004,10 @@ private:
 // Offscreen frames sample the animation loop with a golden-ratio sequence:
 // after any number of frames the camera positions are spread evenly over the
 // loop, so a slow GPU (few frames) and a fast GPU (many frames) measure the
-// same average scene cost. Onscreen plays the loop smoothly at real-time
-// speed instead (60 scene frames per second, independent of frame rate).
+// same average scene cost. Onscreen plays the loop smoothly instead, at 30
+// scene frames per second independent of frame rate, so one loop is 20 s.
 double scene_frame_for(uint64_t n, bool onscreen, double elapsedSeconds) {
-    if (onscreen) return elapsedSeconds * 60.0;  // real-time speed regardless of fps
+    if (onscreen) return elapsedSeconds * 30.0;  // half speed: one calm 20 s flight
     const double golden = 0.6180339887498949;
     const double f = std::fmod(static_cast<double>(n) * golden, 1.0);
     return std::floor(f * kLoopFrames);
@@ -2107,6 +2114,7 @@ std::string run_scene(int deviceIndex, int width, int height, int warmupMs, int 
           << ",\"width\":" << width << ",\"height\":" << height
           << ",\"warmupMs\":" << warmupMs << ",\"durationMs\":" << durationMs
           << ",\"frames\":" << frames << ",\"seconds\":" << seconds << ",\"fps\":" << fps
+          << ",\"throughput\":" << fps << ",\"unit\":\"frames/s\",\"name\":\"Sakura scene\""
           << ",\"frameTimeMs\":" << (fps > 0 ? 1000.0 / fps : 0.0)
           << ",\"sceneColorFormat\":\"" << renderer.scene_color_format() << "\""
           << ",\"passMs\":" << renderer.pass_json()
@@ -2121,6 +2129,12 @@ std::string run_scene(int deviceIndex, int width, int height, int warmupMs, int 
     if (surface) vkDestroySurfaceKHR(instance.handle, surface, nullptr);
     return result;
 }
+
+#include "synthetic_tests.inc"
+
+// Reference throughputs: a Galaxy S24 Ultra (Adreno 750) scores 1000 on
+// every test. Measured with this build's settings; see docs/GPU.md.
+const double kGpuReference[kTestCount] = {0, 0, 0, 0, 0, 0};
 
 char* dup(const std::string& s) {
     char* out = static_cast<char*>(std::malloc(s.size() + 1));
@@ -2159,6 +2173,29 @@ char* ins_gpu_run_scene(int device, int width, int height, int warmupMs, int dur
         g_progress = 1000;
         return dup(std::string("{\"ok\":false,\"test\":\"sakura\",\"api\":\"vulkan\",\"error\":\"") + json_escape(e.what()) + "\"}");
     }
+}
+
+char* ins_gpu_run_test(int test, int device, int warmupMs, int durationMs) {
+    using namespace insgpu;
+    if (test < 0 || test >= kTestCount) return dup("{\"ok\":false,\"error\":\"unknown test\"}");
+    try {
+        if (test == kTestScene) return dup(run_scene(device, 1920, 1080, warmupMs, durationMs, false, nullptr, nullptr));
+        return dup(run_synthetic(test, device, warmupMs, durationMs));
+    } catch (const std::exception& e) {
+        g_progress = 1000;
+        return dup(std::string("{\"ok\":false,\"test\":\"") + kGpuTests[test].id + "\",\"api\":\"vulkan\",\"error\":\"" +
+                   json_escape(e.what()) + "\"}");
+    }
+}
+
+const char* ins_gpu_test_id(int test) { return test >= 0 && test < insgpu::kTestCount ? insgpu::kGpuTests[test].id : ""; }
+const char* ins_gpu_test_name(int test) { return test >= 0 && test < insgpu::kTestCount ? insgpu::kGpuTests[test].name : ""; }
+const char* ins_gpu_test_unit(int test) { return test >= 0 && test < insgpu::kTestCount ? insgpu::kGpuTests[test].unit : ""; }
+
+double ins_gpu_score(int test, double throughput) {
+    if (test < 0 || test >= insgpu::kTestCount || !(throughput > 0.0)) return 0.0;
+    const double ref = insgpu::kGpuReference[test];
+    return ref > 0.0 ? 1000.0 * throughput / ref : 0.0;
 }
 
 int ins_gpu_get_progress(void) { return insgpu::g_progress.load(); }

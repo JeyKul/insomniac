@@ -4,7 +4,6 @@
 // started with --worker, same line protocol as the Windows GUI) so a crash in
 // the engine or a GPU driver can never take the window down: the GUI reports
 // the crash and points at the run log, which the worker flushes every step.
-#define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
 #include "imgui.h"

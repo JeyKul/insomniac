@@ -16,7 +16,7 @@ add_executable(insomniac_gui_linux main.cpp
 set_target_properties(insomniac_gui_linux PROPERTIES OUTPUT_NAME "insomniac-gui")
 target_compile_features(insomniac_gui_linux PRIVATE cxx_std_17)
 target_include_directories(insomniac_gui_linux PRIVATE ../../frontend ${IMGUI})
-target_compile_definitions(insomniac_gui_linux PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS)
+target_compile_definitions(insomniac_gui_linux PRIVATE IMGUI_DISABLE_DEFAULT_SHELL_FUNCTIONS GLFW_INCLUDE_NONE)
 target_link_libraries(insomniac_gui_linux PRIVATE insomniac_core glfw ${CMAKE_DL_LIBS})
 if(TARGET insomniac_gpu)
     target_link_libraries(insomniac_gui_linux PRIVATE insomniac_gpu)

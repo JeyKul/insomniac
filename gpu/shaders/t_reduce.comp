@@ -1,0 +1,20 @@
+#version 450
+// Compute test, step 2: parallel tree reduction of the kinetic energy, one
+// partial sum per 256 bodies.
+layout(local_size_x = 256) in;
+layout(std430, set = 0, binding = 0) readonly buffer PosIn { vec4 pos[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Vel { vec4 vel[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Energy { float energy[]; };
+shared float partial[256];
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint l = gl_LocalInvocationID.x;
+    vec3 v = vel[i].xyz;
+    partial[l] = 0.5 * pos[i].w * dot(v, v);
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (l < s) partial[l] += partial[l + s];
+        barrier();
+    }
+    if (l == 0u) energy[gl_WorkGroupID.x] = partial[0];
+}

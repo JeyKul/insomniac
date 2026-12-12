@@ -52,7 +52,9 @@ void usage() {
         "  memory               cache sweep + STREAM bandwidth\n"
         "  workload <id>        one workload, raw JSON (use --cpu for single-core)\n"
         "  gpu                  Sakura GPU scene (Vulkan); see gpu options below\n"
-        "  gpu-info             list Vulkan devices (JSON)\n\n"
+        "  gpu-info             list Vulkan devices (JSON)\n"
+        "  gpu-suite            all six GPU subtests with scores\n"
+        "  gpu-test <n>         one GPU subtest (0 geometry .. 5 scene), JSON\n\n"
         "options:\n"
         "  --single-only | --multi-only\n"
         "  --cpu <id>           single-core CPU (default: strongest profiled core)\n"
@@ -186,6 +188,8 @@ int main(int argc, char** argv) {
         else if (a == "--dump") g.dump = next();
         else if (a == "run" || a == "info" || a == "memory" || a == "gpu" || a == "gpu-info") command = a;
         else if (a == "workload") { command = a; workload = std::atoi(next()); }
+        else if (a == "gpu-test") { command = a; workload = std::atoi(next()); }
+        else if (a == "gpu-suite") command = a;
         else { usage(); return 2; }
     }
     if (command == "info") {
@@ -200,6 +204,27 @@ int main(int argc, char** argv) {
         Json r(ins_gpu_get_info());
         std::printf("%s\n", r.text.c_str());
         return r.flag("ok") ? 0 : 3;
+    }
+    if (command == "gpu-test") {
+        Json r(ins_gpu_run_test(workload, g.device, 1000, g.durationMs == 15000 ? 4000 : g.durationMs));
+        std::printf("%s\n", r.text.c_str());
+        return r.flag("ok") ? 0 : 3;
+    }
+    if (command == "gpu-suite") {
+        std::vector<double> scores;
+        for (int t = 0; t < INS_GPU_TEST_COUNT; ++t) {
+            const bool scene = t == INS_GPU_TEST_COUNT - 1;
+            Json r(ins_gpu_run_test(t, g.device, scene ? 3000 : 1000, scene ? 15000 : 4000));
+            if (!o.quiet) std::fprintf(stderr, "%s\n", r.text.c_str());
+            const double tp = r.num("throughput", 0.0);
+            const double score = r.flag("ok") ? ins_gpu_score(t, tp) : 0.0;
+            scores.push_back(score);
+            std::printf("%-16s %12.4g %-15s score %6.0f%s\n", ins_gpu_test_name(t), tp, ins_gpu_test_unit(t), score,
+                        r.flag("ok") ? "" : ("  FAILED: " + r.str("error")).c_str());
+            std::fflush(stdout);
+        }
+        std::printf("GPU score %.0f (%s)\n", insfe::geomean(scores), INS_GPU_SCORE_VERSION);
+        return 0;
     }
     if (command == "gpu") {
         std::printf("Sakura GPU scene · Vulkan · %dx%d · %s\n", g.width, g.height,
@@ -221,7 +246,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #else
-    if (command == "gpu" || command == "gpu-info") {
+    if (command == "gpu" || command == "gpu-info" || command == "gpu-test" || command == "gpu-suite") {
         std::printf("this build has no GPU benchmark\n");
         return 2;
     }

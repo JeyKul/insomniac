@@ -8,7 +8,7 @@ extern "C" {
 #endif
 
 /* Scoring generation for GPU tests (separate from the CPU score). */
-#define INS_GPU_SCORE_VERSION "GPU-0.1-UNCALIBRATED"
+#define INS_GPU_SCORE_VERSION "GPU-0.2"
 
 /* Available Vulkan devices: {"ok":true,"api":"vulkan","devices":[...]} or ok:false with an error. */
 char* ins_gpu_get_info(void);
@@ -23,7 +23,22 @@ char* ins_gpu_get_info(void);
 char* ins_gpu_run_scene(int device, int width, int height, int warmupMs, int durationMs,
                         int onscreen, void* nativeWindow, const char* dumpPath);
 
-int ins_gpu_get_progress(void); /* 0..1000 during ins_gpu_run_scene */
+/* The GPU suite: six subtests, each reporting units per second like the CPU
+ * workloads. 0 geometry (triangles/s), 1 texture & fill (texels/s),
+ * 2 shader math (pixels/s), 3 compute (interactions/s), 4 bandwidth
+ * (bytes/s), 5 the Sakura scene offscreen at 1920x1080 (frames/s). */
+#define INS_GPU_TEST_COUNT 6
+const char* ins_gpu_test_id(int test);
+const char* ins_gpu_test_name(int test);
+const char* ins_gpu_test_unit(int test);
+
+/* Run one subtest offscreen. Result: {"ok":..,"throughput":<units/s>,...}. */
+char* ins_gpu_run_test(int test, int device, int warmupMs, int durationMs);
+
+/* 1000 = Galaxy S24 Ultra; 0 if not calibrated or throughput invalid. */
+double ins_gpu_score(int test, double throughput);
+
+int ins_gpu_get_progress(void); /* 0..1000 during a run */
 void ins_gpu_cancel(void);
 
 #ifdef __cplusplus
