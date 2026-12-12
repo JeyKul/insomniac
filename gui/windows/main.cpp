@@ -29,6 +29,9 @@
 
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
+#ifdef INS_HAVE_GPU
+#include "insomniac_gpu_frontend.hpp"
+#endif
 
 namespace {
 
@@ -102,6 +105,7 @@ std::string fmt(const char* f, double v) {
 // Protocol on stdout, one UTF-8 line per event, tab-separated:
 //   STATUS <text> | PROGRESS <0..1000> | ROW <phase> <name> <throughput> <score> <note>
 //   SCORE <phase> <value> | LOG <path> | DONE <valid 0/1> | CANCELLED
+//   GPUDEV <index> <name> <type> <default 0/1>   (--worker gpu-info only)
 
 HANDLE g_out = INVALID_HANDLE_VALUE;
 HANDLE g_log = INVALID_HANDLE_VALUE;
@@ -244,6 +248,18 @@ int run_worker(int argc, wchar_t** argv) {
     g_out = GetStdHandle(STD_OUTPUT_HANDLE);
     SetUnhandledExceptionFilter(worker_crash_filter);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);  // no WER dialog; the GUI reports it
+#ifdef INS_HAVE_GPU
+    if (argc > 2 && std::wcscmp(argv[2], L"gpu-info") == 0) {
+        // Startup probe for the device list: no run log. Loading the Vulkan
+        // driver happens here so a broken driver cannot take the GUI down.
+        const insfe::GpuInfo info = insfe::gpu_info();
+        for (const auto& d : info.devices)
+            emit("GPUDEV\t" + std::to_string(d.index) + "\t" + d.name + "\t" + d.type + "\t" +
+                 (d.index == info.defaultDevice ? "1" : "0"));
+        emit(std::string("DONE\t") + (info.ok ? "1" : "0"));
+        return 0;
+    }
+#endif
 
     const std::wstring logPath = logs_dir() + L"\\run-" + timestamp_for_file() + L".log";
     g_log = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
@@ -300,6 +316,35 @@ int run_worker(int argc, wchar_t** argv) {
         emit(std::string("DONE\t") + (valid ? "1" : "0"));
         return 0;
     }
+#ifdef INS_HAVE_GPU
+    if (kind == L"gpu") {
+        // --worker gpu <device -1=default> <onscreen 0/1>
+        const int device = argc > 3 ? arg(3) : -1;
+        const bool onscreen = arg(4) == 1;
+        log_line("gpu: " + insfe::Json(ins_gpu_get_info()).text);
+        log_line(std::string("run: gpu sakura, device ") + std::to_string(device) + (onscreen ? ", watch" : ", scored"));
+        g_step = onscreen ? "GPU watch" : "GPU scene";
+        emit(onscreen ? "STATUS\tWatching the Sakura scene · close its window to stop"
+                      : "STATUS\tGPU · Sakura scene · 1920×1080 offscreen");
+        const insfe::Json r = insfe::run_gpu_scene(device, onscreen, [](double f) {
+            emit("PROGRESS\t" + std::to_string(static_cast<int>(f * 1000.0)));
+        });
+        log_line("raw gpu: " + r.text);
+        const bool closedEarly = r.str("error") == "window_closed" && r.num("frames", 0) > 0;
+        const bool ok = r.flag("ok") || closedEarly;
+        const std::string name = insfe::gpu_result_device(r).str("name");
+        const std::string fps = fmt("%.1f fps", r.num("fps", 0.0));
+        emit(std::string("ROW\tGPU\t") + (onscreen ? "Sakura · window" : "Sakura · 1920×1080") + "\t" +
+             (ok ? fps : "-") + "\t-\t" + (ok ? name + (onscreen ? " · not comparable" : "") : "failed: " + r.str("error")));
+        if (ok && !onscreen) {
+            for (const auto& pass : insfe::gpu_pass_times(r))
+                emit("ROW\tGPU pass\t" + pass.first + "\t" + fmt("%.2f ms", pass.second) + "\t-\t");
+            emit("SCORE\tGPU\t" + fps);
+        }
+        emit(std::string("DONE\t") + (ok ? "1" : "0"));
+        return 0;
+    }
+#endif
     if (kind == L"crashtest") {
         // Verifies crash logging end to end; never offered in the UI.
         g_step = "crash test";
@@ -316,13 +361,14 @@ enum : int {
     IDC_MEM_RUN, IDC_MEM_SCOPE, IDC_MEM_CPU,
     IDC_RUN_CPU, IDC_RUN_MEM, IDC_CANCEL, IDC_SAVE, IDC_LOGS,
     IDC_PROGRESS, IDC_STATUS, IDC_SCORE_SINGLE, IDC_SCORE_MULTI, IDC_LIST,
+    IDC_GPU_DEVICE, IDC_RUN_GPU, IDC_WATCH_GPU, IDC_SCORE_GPU,
 };
 
 constexpr UINT WM_WORKER_LINE = WM_APP + 1;   // lParam: std::string* (owned by receiver)
 constexpr UINT WM_WORKER_EXIT = WM_APP + 2;   // wParam: exit code
 
 HINSTANCE g_inst;
-HWND g_wnd, g_list, g_progress, g_status, g_scoreSingle, g_scoreMulti, g_cooldownLabel;
+HWND g_wnd, g_list, g_progress, g_status, g_scoreSingle, g_scoreMulti, g_scoreGpu, g_cooldownLabel;
 HFONT g_font, g_bigFont;
 int g_dpi = 96;
 HANDLE g_child = nullptr;
@@ -331,6 +377,8 @@ std::atomic<bool> g_cancelRequested{false};
 std::string g_logPath;
 bool g_gotDone = false;
 std::vector<int> g_cpuIds;
+std::vector<int> g_gpuIds;   // combo row -> Vulkan device index
+bool g_gpuProbe = false;      // the running worker is the startup device probe
 
 int px(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -351,6 +399,8 @@ void set_running(bool running) {
     g_running = running;
     for (int id : {IDC_RUN_CPU, IDC_RUN_MEM, IDC_CPU_MODE, IDC_CPU_PICK, IDC_COOLDOWN, IDC_MEM_RUN, IDC_MEM_SCOPE, IDC_MEM_CPU})
         EnableWindow(GetDlgItem(g_wnd, id), !running);
+    for (int id : {IDC_GPU_DEVICE, IDC_RUN_GPU, IDC_WATCH_GPU})
+        EnableWindow(GetDlgItem(g_wnd, id), !running && !g_gpuIds.empty());
     EnableWindow(GetDlgItem(g_wnd, IDC_CANCEL), running);
 }
 
@@ -432,12 +482,20 @@ void start_worker(const std::wstring& args) {
 void on_worker_line(const std::string& line) {
     const auto p = split_tabs(widen(line));
     if (p.empty()) return;
+    if (g_gpuProbe) {
+        if (p[0] == L"GPUDEV" && p.size() > 4) {
+            g_gpuIds.push_back(_wtoi(p[1].c_str()));
+            combo_add(IDC_GPU_DEVICE, p[2] + L" · " + p[3]);
+            if (p[4] == L"1") combo_set(IDC_GPU_DEVICE, static_cast<int>(g_gpuIds.size()) - 1);
+        }
+        return;
+    }
     if (p[0] == L"STATUS" && p.size() > 1) SetWindowTextW(g_status, p[1].c_str());
     else if (p[0] == L"PROGRESS" && p.size() > 1) SendMessageW(g_progress, PBM_SETPOS, _wtoi(p[1].c_str()), 0);
     else if (p[0] == L"ROW" && p.size() > 5) list_add(p[1], p[2], p[3], p[4], p[5]);
     else if (p[0] == L"SCORE" && p.size() > 2) {
         const std::wstring text = p[1] + L": " + p[2];
-        SetWindowTextW(p[1] == L"Single-core" ? g_scoreSingle : g_scoreMulti, text.c_str());
+        SetWindowTextW(p[1] == L"Single-core" ? g_scoreSingle : p[1] == L"GPU" ? g_scoreGpu : g_scoreMulti, text.c_str());
     } else if (p[0] == L"LOG" && p.size() > 1) g_logPath = narrow(p[1]);
     else if (p[0] == L"DONE" && p.size() > 1) {
         g_gotDone = true;
@@ -450,6 +508,14 @@ void on_worker_exit(DWORD code) {
     if (g_child) {
         CloseHandle(g_child);
         g_child = nullptr;
+    }
+    if (g_gpuProbe) {
+        g_gpuProbe = false;
+        if (g_gpuIds.empty()) combo_add(IDC_GPU_DEVICE, L"No Vulkan GPU found");
+        if (combo_get(IDC_GPU_DEVICE) < 0) combo_set(IDC_GPU_DEVICE, 0);
+        set_running(false);
+        SetWindowTextW(g_status, L"Ready");
+        return;
     }
     set_running(false);
     if (g_cancelRequested) {
@@ -503,6 +569,8 @@ void save_results() {
     GetWindowTextW(g_scoreSingle, buf, 256);
     text += std::wstring(buf) + L"\r\n";
     GetWindowTextW(g_scoreMulti, buf, 256);
+    text += std::wstring(buf) + L"\r\n";
+    GetWindowTextW(g_scoreGpu, buf, 256);
     text += std::wstring(buf) + L"\r\n\r\n";
     const int rows = ListView_GetItemCount(g_list);
     for (int r = 0; r < rows; ++r) {
@@ -566,6 +634,14 @@ void create_controls() {
     control(L"BUTTON", L"Run memory benchmark", WS_TABSTOP, 420, y + 14, 140, 30, IDC_RUN_MEM);
 
     y += 92;
+    control(L"BUTTON", L"GPU benchmark (Vulkan · Sakura scene)", BS_GROUPBOX, 10, y, 560, 82, 0);
+    control(L"STATIC", L"GPU", 0, 22, y + 24, 90, 20, 0);
+    control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 120, y + 20, 290, 200, IDC_GPU_DEVICE);
+    control(L"STATIC", L"Scored: 1920×1080 offscreen, 15 s. Watch: a window, not scored.", 0, 22, y + 54, 390, 20, 0);
+    control(L"BUTTON", L"Run GPU benchmark", WS_TABSTOP, 420, y + 14, 140, 30, IDC_RUN_GPU);
+    control(L"BUTTON", L"Watch", WS_TABSTOP, 420, y + 46, 140, 28, IDC_WATCH_GPU);
+
+    y += 92;
     control(L"BUTTON", L"Cancel", WS_TABSTOP, 10, y, 90, 28, IDC_CANCEL);
     control(L"BUTTON", L"Save results…", WS_TABSTOP, 106, y, 110, 28, IDC_SAVE);
     control(L"BUTTON", L"Open log folder", WS_TABSTOP, 222, y, 120, 28, IDC_LOGS);
@@ -575,10 +651,11 @@ void create_controls() {
     y += 36;
     g_status = control(L"STATIC", L"Ready", SS_LEFTNOWORDWRAP, 10, y, 560, 20, IDC_STATUS);
     y += 24;
-    g_scoreSingle = control(L"STATIC", L"Single-core: –", 0, 10, y, 270, 30, IDC_SCORE_SINGLE);
-    g_scoreMulti = control(L"STATIC", L"Multi-core: –", 0, 290, y, 280, 30, IDC_SCORE_MULTI);
-    SendMessageW(g_scoreSingle, WM_SETFONT, reinterpret_cast<WPARAM>(g_bigFont), TRUE);
-    SendMessageW(g_scoreMulti, WM_SETFONT, reinterpret_cast<WPARAM>(g_bigFont), TRUE);
+    g_scoreSingle = control(L"STATIC", L"Single-core: –", 0, 10, y, 180, 30, IDC_SCORE_SINGLE);
+    g_scoreMulti = control(L"STATIC", L"Multi-core: –", 0, 196, y, 180, 30, IDC_SCORE_MULTI);
+    g_scoreGpu = control(L"STATIC", L"GPU: –", 0, 382, y, 188, 30, IDC_SCORE_GPU);
+    for (HWND h : {g_scoreSingle, g_scoreMulti, g_scoreGpu})
+        SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(g_bigFont), TRUE);
 
     y += 36;
     g_list = control(WC_LISTVIEWW, L"", LVS_REPORT | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 10, y, 560, 260, IDC_LIST);
@@ -596,6 +673,14 @@ void create_controls() {
     fill_cpu_combos();
     update_cooldown_label();
     set_running(false);
+#ifdef INS_HAVE_GPU
+    g_gpuProbe = true;
+    start_worker(L"gpu-info");
+    SetWindowTextW(g_status, L"Looking for Vulkan GPUs…");
+#else
+    combo_add(IDC_GPU_DEVICE, L"Not included in this build");
+    combo_set(IDC_GPU_DEVICE, 0);
+#endif
 }
 
 void layout(int width, int height) {
@@ -611,6 +696,7 @@ void clear_results() {
     ListView_DeleteAllItems(g_list);
     SetWindowTextW(g_scoreSingle, L"Single-core: –");
     SetWindowTextW(g_scoreMulti, L"Multi-core: –");
+    SetWindowTextW(g_scoreGpu, L"GPU: –");
 }
 
 LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -625,7 +711,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_GETMINMAXINFO: {
         auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
         mm->ptMinTrackSize.x = px(600);
-        mm->ptMinTrackSize.y = px(520);
+        mm->ptMinTrackSize.y = px(610);
         return 0;
     }
     case WM_HSCROLL:
@@ -651,6 +737,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int cpu = g_cpuIds.empty() ? 0 : g_cpuIds[static_cast<size_t>(pick)];
             clear_results();
             start_worker(L"memory " + std::to_wstring(run) + L" " + std::to_wstring(scope) + L" " + std::to_wstring(cpu));
+            return 0;
+        }
+        case IDC_RUN_GPU:
+        case IDC_WATCH_GPU: {
+            const int pick = combo_get(IDC_GPU_DEVICE);
+            if (pick < 0 || pick >= static_cast<int>(g_gpuIds.size())) return 0;
+            clear_results();
+            start_worker(L"gpu " + std::to_wstring(g_gpuIds[static_cast<size_t>(pick)]) +
+                         (LOWORD(wp) == IDC_WATCH_GPU ? L" 1" : L" 0"));
             return 0;
         }
         case IDC_CANCEL:
@@ -743,7 +838,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassExW(&wc);
 
     const std::wstring title = L"Insomniac " + widen(ins_engine_version());
-    RECT r{0, 0, px(580), px(640)};
+    RECT r{0, 0, px(580), px(730)};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
                                 r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);

@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang ninja-build cmake openjdk-17-jdk-headless python3 libxcb1-dev
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build cmake openjdk-17-jdk-headless python3 libxcb1-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxext-dev
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DINS_ENGINE_VERSION="$VERSION"
         env:
@@ -46,10 +46,15 @@ jobs:
         run: cmake --build build
       - name: Test
         run: ctest --test-dir build --output-on-failure
+      - name: GUI worker smoke test
+        run: |
+          ldd build/gui/linux/insomniac-gui
+          build/gui/linux/insomniac-gui --worker memory 1 1 0 | tee worker.txt
+          grep -q "^DONE	1" worker.txt
       - name: Package
         run: |
           mkdir -p dist/insomniac-linux-${{ matrix.arch }}
-          cp build/cli/insomniac README.md dist/insomniac-linux-${{ matrix.arch }}/
+          cp build/cli/insomniac build/gui/linux/insomniac-gui README.md dist/insomniac-linux-${{ matrix.arch }}/
           tar -C dist -czf insomniac-linux-${{ matrix.arch }}.tar.gz insomniac-linux-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:

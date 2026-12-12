@@ -4,7 +4,7 @@ CPU-throughput and memory benchmark with one native engine for **Android, Window
 
 ## Downloads
 
-Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (`Insomniac.exe` GUI for Windows 7+ and `insomniac-cli.exe`, both single self-contained files), `insomniac-linux-x86_64.tar.gz` / `insomniac-linux-arm64.tar.gz`, `insomniac-android-<version>.apk`.
+Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (`Insomniac.exe` GUI for Windows 7+ and `insomniac-cli.exe`, both single self-contained files), `insomniac-linux-x86_64.tar.gz` / `insomniac-linux-arm64.tar.gz` (`insomniac-gui` window and `insomniac` CLI), `insomniac-android-<version>.apk`.
 
 Channels: tags `vX.Y.Z-alpha.N` → **Alpha**, `vX.Y.Z-beta.N` → **Beta** (both pre-releases), `vX.Y.Z` → **Release**.
 
@@ -25,6 +25,7 @@ insomniac info | memory | workload <id> [--cpu N]
 | `android/` | Android app (Compose); `jni_bridge.cpp` wraps the C API. |
 | `cli/` | Desktop CLI. |
 | `gui/windows/` | Win32 GUI (Windows 7+, system DLLs only). Benchmarks run in a worker process; crashes are logged to `%LOCALAPPDATA%\Insomniac\logs` and reported without closing the window. |
+| `gui/linux/` | Linux GUI (`insomniac-gui`): Dear ImGui on GLFW/X11 + OpenGL 3, all built in; links only glibc and loads X11/GL at runtime. Same worker-process design; logs in `~/.local/state/insomniac/logs`. |
 | `frontend/` | Benchmark sequence shared by the CLI and GUI (same as the Android app). |
 | `third_party/zlib/` | zlib 1.3.1, built from source everywhere. |
 | `tests/` | Host tests incl. `hotplug_sim.sh` (simulated CPU hotplug). |

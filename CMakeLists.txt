@@ -29,6 +29,11 @@ if(WIN32)
     add_subdirectory(gui/windows)
 endif()
 
+option(INS_BUILD_LINUX_GUI "Build the Linux GUI (needs X11 headers)" ON)
+if(INS_BUILD_LINUX_GUI AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID)
+    add_subdirectory(gui/linux)
+endif()
+
 option(INS_BUILD_TESTS "Build host regression tests" ON)
 if(INS_BUILD_TESTS AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     enable_testing()
