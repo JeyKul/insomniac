@@ -76,7 +76,8 @@ jobs:
             if ($bad) { throw "Unexpected DLL dependencies in ${exe}: $bad" }
             $imports = & $dumpbin /imports $exe | Out-String
             $hits = [regex]::Matches($imports, "\b($win8plus)\b") | ForEach-Object { $_.Value } | Sort-Object -Unique
-            if ($hits) { throw "Windows 8+ imports in ${exe}: $hits" }
+            # Windows on ARM64 starts at Windows 10, so only x64 must stay Windows 7 compatible.
+            if ($hits -and '${{ matrix.arch }}' -eq 'x64') { throw "Windows 8+ imports in ${exe}: $hits" }
             & $dumpbin /headers $exe | Select-String 'subsystem version'
           }
       - name: Smoke test
