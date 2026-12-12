@@ -1,0 +1,80 @@
+import java.time.Instant
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+android {
+    namespace = "dev.nightshot.throughputbench"
+    compileSdk = 35
+    ndkVersion = "27.0.12077973"
+
+    buildFeatures {
+        buildConfig = true
+        compose = true
+    }
+
+    defaultConfig {
+        applicationId = "dev.nightshot.throughputbench"
+        minSdk = 24
+        targetSdk = 28
+        versionCode = 19
+        versionName = "0.9.0"
+
+        buildConfigField("String", "BUILD_DATE_UTC", "\"${Instant.now()}\"")
+        buildConfigField("String", "ANDROID_GRADLE_PLUGIN_VERSION", "\"8.7.3\"")
+        buildConfigField("String", "GRADLE_VERSION", "\"8.9\"")
+        buildConfigField("String", "KOTLIN_VERSION", "\"2.0.21\"")
+        buildConfigField("String", "COMPOSE_BOM_VERSION", "\"2024.12.01\"")
+        buildConfigField("int", "COMPILE_SDK", "35")
+        buildConfigField("int", "MIN_SDK", "24")
+        buildConfigField("int", "TARGET_SDK", "28")
+        buildConfigField("int", "JAVA_TARGET", "17")
+        buildConfigField("String", "NDK_VERSION", "\"27.0.12077973\"")
+        buildConfigField("String", "CMAKE_VERSION", "\"3.22.1\"")
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
+
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG")
+                arguments += listOf("-DANDROID_STL=c++_static")
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+        debug {
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    implementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.foundation:foundation")
+    implementation("androidx.compose.animation:animation")
+    implementation("androidx.compose.material3:material3")
+}

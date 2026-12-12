@@ -1,0 +1,48 @@
+{
+  "benchmark": "ThroughputBench",
+  "baseline_version": "TB-2",
+  "score_reference": 100.0,
+  "reference_device": "Samsung Galaxy S8 (SM-G950F), Exynos 8895",
+  "single_core_reference_cpu": "CPU 4, Mongoose M2",
+  "calibration_status": "provisional_user_agreed_single_run",
+  "calibration_source": "User-provided ThroughputBench 0.2.2 screenshot, 2026-12-06",
+  "scoring_method": "geometric_mean_of_five_subtest_scores",
+  "subtest_score_formula": "100 * measured_throughput / S8_single_core_reference_throughput_for_same_subtest",
+  "aggregate_formula": "exp(mean(ln(subtest_score_i)))",
+  "single_core_reference_throughput_per_second": {
+    "integer": 17400000.0,
+    "fp32": 46920000.0,
+    "fp64": 45700000.0,
+    "simd": 45425000.0,
+    "matrix": 4696370000.0
+  },
+  "multi_core_reference_throughput_per_second": {
+    "integer": 138250000.0,
+    "fp32": 365000000.0,
+    "fp64": 367140000.0,
+    "simd": 382495000.0,
+    "matrix": 29304720000.0
+  },
+  "derived_reference_scores": {
+    "single_core_aggregate": 100.0,
+    "multi_core_subtests": {
+      "integer": 794.5402298850576,
+      "fp32": 777.9198635976129,
+      "fp64": 803.3698030634573,
+      "simd": 842.0363236103467,
+      "matrix": 623.9866109356801
+    },
+    "multi_core_aggregate": 764.3538734004537
+  },
+  "memory_baseline": {
+    "status": "not_calibrated",
+    "note": "Memory hierarchy/bandwidth has been separated from CPU scoring. Do not reuse the 0.2.x 256 KiB memory result as a DRAM reference."
+  },
+  "notes": [
+    "The agreed display scale sets the reference single-core aggregate to 100.00 points.",
+    "Multi-core scores use the same single-core per-subtest denominator so the reference Galaxy S8 multi-core aggregate is approximately 764.35 points.",
+    "The multi-core values are retained for audit; they are not used as denominators.",
+    "The screenshot represents one run. Replace with per-workload medians from at least five valid runs before describing the calibration as statistically stable.",
+    "TB-3.1 corrected the NEON SIMD loop work-unit count from 32 to 16 so it matches the scalar fallback (8 lanes \u00d7 multiply + add). The historical S8 single- and multi-core SIMD throughput references were both divided by two; this preserves every previously calibrated SIMD point while making future raw throughput use a consistent work-unit definition."
+  ]
+}
