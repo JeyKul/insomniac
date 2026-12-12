@@ -61,4 +61,12 @@ INS_JNI(jstring, runGpuScene)(JNIEnv* env, jobject, jint width, jint height, jin
     if (window) ANativeWindow_release(window);
     return result;
 }
+
+INS_JNI(jstring, runGpuTest)(JNIEnv* env, jobject, jint test, jint warmupMs, jint durationMs) {
+    return take(env, ins_gpu_run_test(test, -1, warmupMs, durationMs));
+}
+INS_JNI(jint, getGpuTestCount)(JNIEnv*, jobject) { return INS_GPU_TEST_COUNT; }
+INS_JNI(jstring, getGpuTestName)(JNIEnv* env, jobject, jint test) { return env->NewStringUTF(ins_gpu_test_name(test)); }
+INS_JNI(jstring, getGpuTestUnit)(JNIEnv* env, jobject, jint test) { return env->NewStringUTF(ins_gpu_test_unit(test)); }
+INS_JNI(jdouble, gpuScore)(JNIEnv*, jobject, jint test, jdouble throughput) { return ins_gpu_score(test, throughput); }
 #endif

@@ -58,6 +58,6 @@ class GpuSceneActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private companion object {
-        const val WATCH_MS = 120000
+        const val WATCH_MS = 20000  // one flight through the scene
     }
 }

@@ -1,6 +1,6 @@
 #version 450
 // Bandwidth test: one direction of a 9-tap Gaussian (5 bilinear fetches) over
-// a 2560x1440 RGBA16F target. Two passes (horizontal + vertical) per iteration.
+// a 3840x2160 RGBA16F target. Two passes (horizontal + vertical) per iteration.
 layout(set = 0, binding = 0) uniform sampler2D src;
 layout(push_constant) uniform Push { vec2 step; } P;
 layout(location = 0) in vec2 vUv;

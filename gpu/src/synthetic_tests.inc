@@ -27,7 +27,9 @@ constexpr uint32_t kTestWidth = 1920, kTestHeight = 1080;
 constexpr uint32_t kGeometryInstances = 256;
 constexpr uint32_t kTextureLayersPerPass = 16;
 constexpr uint32_t kBodies = 8192;
-constexpr uint32_t kBlurWidth = 2560, kBlurHeight = 1440;
+// Two 4K RGBA16F targets, 133 MB together: larger than any GPU cache (the
+// RX 6000 Infinity Cache is 96-128 MB), so this measures memory, not cache.
+constexpr uint32_t kBlurWidth = 3840, kBlurHeight = 2160;
 constexpr double kBatchTargetMs = 8.0;
 constexpr uint32_t kMaxBatch = 4096;
 

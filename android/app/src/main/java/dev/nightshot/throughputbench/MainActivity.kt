@@ -216,6 +216,9 @@ class MainActivity : ComponentActivity() {
         const val GPU_HEIGHT = 1080
         const val GPU_WARMUP_MS = 3000
         const val GPU_DURATION_MS = 15000
+        const val GPU_TEST_WARMUP_MS = 1000
+        const val GPU_TEST_DURATION_MS = 4000
+        const val GPU_REST_MS = 2000
     }
 
     private val cpuWorkloads = listOf(
@@ -784,8 +787,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun buildGpuHome() {
-        addText("Sakura · Vulkan scene", 20f)
-        addText("A cherry tree in spring: a meadow of grass, tens of thousands of blossoms, falling petals, shadows, a reflecting pond, sun shafts and bloom. Rendered offscreen at 1920×1080 so the display and vsync do not limit the result.", 13f)
+        addText("Six GPU tests · Vulkan", 20f)
+        addText("Geometry, texture & fill, shader math, compute, memory bandwidth and the Sakura scene: a cherry tree in spring with grass, blossoms, falling petals, shadows, a reflecting pond, sun shafts and bloom. Everything renders offscreen, so the display and vsync do not limit the result. About a minute.", 13f)
         val info = try { JSONObject(BenchmarkNative.getGpuInfo()) } catch (_: Exception) { JSONObject() }
         val devices = info.optJSONArray("devices")
         val device = devices?.optJSONObject(info.optInt("defaultDevice", 0))
@@ -800,52 +803,104 @@ class MainActivity : ComponentActivity() {
         addInfoLine("Vulkan", device.optString("apiVersion"))
         addAction("Run GPU benchmark", primary = true) { startGpuBenchmark() }
         addAction("Watch the scene") { startActivity(android.content.Intent(this, GpuSceneActivity::class.java)) }
-        addText("Watch mode shows the scene on screen with a live fps counter. It is limited by the display and is not scored.", 12f)
+        addText("Watch mode flies once through the Sakura scene on screen with a live fps counter. It is limited by the display and is not scored.", 12f)
     }
 
+    private class GpuRow(val name: String, val unit: String, val throughput: Double, val score: Double, val ok: Boolean, val error: String)
+
+    // Same sequence as the desktop front ends (frontend/insomniac_gpu_frontend.hpp).
     private fun startGpuBenchmark() {
         if (running) return
         running = true
         cancelRequested = false
+        applyBenchmarkWakeState(true)
         baseLayout("GPU benchmark")
-        addProgressElement("Sakura scene", "Loading textures and pipelines…", 0f, cancellable = true)
+        val count = BenchmarkNative.getGpuTestCount()
+        val names = (0 until count).map { BenchmarkNative.getGpuTestName(it) }
+        val weights = (0 until count).map { if (it == count - 1) GPU_WARMUP_MS + GPU_DURATION_MS else GPU_TEST_WARMUP_MS + GPU_TEST_DURATION_MS }
+        val total = weights.sum() + (count - 1) * GPU_REST_MS
+        val current = java.util.concurrent.atomic.AtomicInteger(0)
+        val done = java.util.concurrent.atomic.AtomicInteger(0)
+        val resting = java.util.concurrent.atomic.AtomicBoolean(false)
+        addProgressElement(names[0], "Loading…", 0f, cancellable = true)
         val poller = Thread {
             while (running) {
-                val progress = BenchmarkNative.getGpuProgress() / 1000f
+                val t = current.get()
+                val rest = resting.get()
+                val fraction = (done.get() + if (rest) 0f else weights[t] * BenchmarkNative.getGpuProgress() / 1000f) / total
                 runOnUiThread {
                     if (running && screenElements.firstOrNull() is UiElement.Progress && !cancelRequested)
-                        addProgressElement("Sakura scene", if (progress < 0.17f) "Warming up" else "Measuring", progress, cancellable = true)
+                        addProgressElement(if (rest) "Resting between tests" else names[t],
+                            "Test ${t + 1} of $count", fraction, cancellable = true)
                 }
                 try { Thread.sleep(200) } catch (_: InterruptedException) { break }
             }
         }
         poller.start()
         executor.execute {
-            val raw = try {
-                BenchmarkNative.runGpuScene(GPU_WIDTH, GPU_HEIGHT, GPU_WARMUP_MS, GPU_DURATION_MS, null)
-            } catch (e: Throwable) {
-                "{\"ok\":false,\"error\":\"${e.message}\"}"
+            val rows = mutableListOf<GpuRow>()
+            var device = ""
+            var cancelled = false
+            for (t in 0 until count) {
+                if (t > 0) {
+                    resting.set(true)
+                    var left = GPU_REST_MS
+                    while (left > 0 && !cancelRequested) { Thread.sleep(100); left -= 100 }
+                    done.addAndGet(GPU_REST_MS)
+                    resting.set(false)
+                }
+                if (cancelRequested) { cancelled = true; break }
+                current.set(t)
+                val scene = t == count - 1
+                val raw = try {
+                    BenchmarkNative.runGpuTest(t, if (scene) GPU_WARMUP_MS else GPU_TEST_WARMUP_MS, if (scene) GPU_DURATION_MS else GPU_TEST_DURATION_MS)
+                } catch (e: Throwable) {
+                    "{\"ok\":false,\"error\":\"${e.message}\"}"
+                }
+                done.addAndGet(weights[t])
+                val r = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                android.util.Log.i("InsomniacGpu", "test $t: $raw")
+                if (r.optString("error") == "cancelled") { cancelled = true; break }
+                if (device.isEmpty()) device = r.optJSONObject("device")?.optString("name") ?: ""
+                val ok = r.optBoolean("ok", false)
+                val tp = r.optDouble("throughput", 0.0)
+                rows += GpuRow(names[t], BenchmarkNative.getGpuTestUnit(t), tp, if (ok) BenchmarkNative.gpuScore(t, tp) else 0.0, ok, r.optString("error"))
             }
             running = false
             poller.interrupt()
-            runOnUiThread { showGpuResult(JSONObject(raw)) }
+            runOnUiThread {
+                applyBenchmarkWakeState(false)
+                showGpuResult(rows, device, cancelled)
+            }
         }
     }
 
-    private fun showGpuResult(r: JSONObject) {
+    private fun formatGpuThroughput(value: Double, unit: String): String {
+        var v = value
+        var p = 0
+        val prefixes = listOf("", "K", "M", "G", "T")
+        if (unit != "frames/s") while (v >= 1000.0 && p < 4) { v /= 1000.0; p++ }
+        val number = String.format(Locale.ROOT, if (v >= 100) "%.0f" else if (v >= 10) "%.1f" else "%.2f", v)
+        return if (unit == "bytes/s") "$number ${prefixes[p]}B/s" else if (p == 0) "$number $unit" else "$number ${prefixes[p]} $unit"
+    }
+
+    private fun showGpuResult(rows: List<GpuRow>, device: String, cancelled: Boolean) {
         baseLayout("GPU benchmark results")
-        if (!r.optBoolean("ok", false)) {
-            addText(if (r.optString("error") == "cancelled") "Benchmark cancelled" else "GPU benchmark failed: ${r.optString("error")}", 16f, warning = true)
+        if (cancelled || rows.isEmpty()) {
+            addText(if (cancelled) "Benchmark cancelled" else "GPU benchmark failed", 16f, warning = true)
             addAction("Back", primary = true) { buildHome(HomeSection.GPU) }
             return
         }
-        val fps = r.optDouble("fps", 0.0)
-        addText(String.format(Locale.ROOT, "%.1f fps", fps), 28f)
-        addText(String.format(Locale.ROOT, "%.2f ms per frame · %d frames in %.1f s", r.optDouble("frameTimeMs"), r.optInt("frames"), r.optDouble("seconds")), 13f)
-        val device = r.optJSONObject("device")
-        addInfoLine("GPU", device?.optString("name") ?: "")
-        addInfoLine("Resolution", "${r.optInt("width")}×${r.optInt("height")} offscreen")
-        addInfoLine("Score version", r.optString("scoreVersion"))
+        val scores = rows.map { it.score }
+        val total = if (scores.all { it > 0.0 }) kotlin.math.exp(scores.sumOf { kotlin.math.ln(it) } / scores.size) else 0.0
+        addText(if (total > 0.0) String.format(Locale.ROOT, "GPU score %.0f", total) else "GPU score: not calibrated", 28f)
+        addText("1000 = Galaxy S24 Ultra on every test", 12f)
+        addInfoLine("GPU", device)
+        for (row in rows) {
+            val value = if (row.ok) formatGpuThroughput(row.throughput, row.unit) else "failed: ${row.error}"
+            addInfoLine(row.name, if (row.ok && row.score > 0.0) String.format(Locale.ROOT, "%s · %.0f", value, row.score) else value)
+        }
+        addInfoLine("Score version", "GPU-0.2")
         addAction("Run again", primary = true) { startGpuBenchmark() }
         addAction("Back") { buildHome(HomeSection.GPU) }
     }

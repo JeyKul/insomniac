@@ -255,30 +255,49 @@ int run_worker(int argc, char** argv) {
     }
 #ifdef INS_HAVE_GPU
     if (kind == "gpu") {
-        // --worker gpu <device -1=default> <onscreen 0/1>
+        // --worker gpu <device -1=default> <onscreen 0/1>: 0 runs the scored
+        // suite, 1 one flight through the Sakura scene in a window.
         const int device = argc > 3 ? arg(3) : -1;
         const bool onscreen = arg(4) == 1;
         log_line("gpu: " + insfe::Json(ins_gpu_get_info()).text);
-        log_line(std::string("run: gpu sakura, device ") + std::to_string(device) + (onscreen ? ", watch" : ", scored"));
-        set_step(onscreen ? "GPU watch" : "GPU scene");
-        emit(onscreen ? "STATUS\tWatching the Sakura scene · close its window to stop"
-                      : "STATUS\tGPU · Sakura scene · 1920×1080 offscreen");
-        const insfe::Json r = insfe::run_gpu_scene(device, onscreen, [](double f) {
-            emit("PROGRESS\t" + std::to_string(static_cast<int>(f * 1000.0)));
-        });
-        log_line("raw gpu: " + r.text);
-        const bool closedEarly = r.str("error") == "window_closed" && r.num("frames", 0) > 0;
-        const bool ok = r.flag("ok") || closedEarly;
-        const std::string name = insfe::gpu_result_device(r).str("name");
-        const std::string fps = fmt("%.1f fps", r.num("fps", 0.0));
-        emit(std::string("ROW\tGPU\t") + (onscreen ? "Sakura · window" : "Sakura · 1920×1080") + "\t" +
-             (ok ? fps : "-") + "\t-\t" + (ok ? name + (onscreen ? " · not comparable" : "") : "failed: " + r.str("error")));
-        if (ok && !onscreen) {
-            for (const auto& pass : insfe::gpu_pass_times(r))
-                emit("ROW\tGPU pass\t" + pass.first + "\t" + fmt("%.2f ms", pass.second) + "\t-\t");
-            emit("SCORE\tGPU\t" + fps);
+        log_line(std::string("run: gpu, device ") + std::to_string(device) + (onscreen ? ", watch" : ", suite"));
+        if (onscreen) {
+            set_step("GPU watch");
+            emit("STATUS\tWatching the Sakura scene");
+            const insfe::Json r = insfe::run_gpu_scene(device, true, [](double f) {
+                emit("PROGRESS\t" + std::to_string(static_cast<int>(f * 1000.0)));
+            });
+            log_line("raw gpu: " + r.text);
+            const bool ok = r.flag("ok") || (r.str("error") == "window_closed" && r.num("frames", 0) > 0);
+            emit(std::string("ROW\tGPU\tSakura · window\t") + (ok ? fmt("%.1f fps", r.num("fps", 0.0)) : "-") +
+                 "\t-\t" + (ok ? "not comparable" : "failed: " + r.str("error")));
+            emit(std::string("DONE\t") + (ok ? "1" : "0"));
+            return 0;
         }
-        emit(std::string("DONE\t") + (ok ? "1" : "0"));
+        struct GpuSink : insfe::GpuSuiteSink {
+            void status(const std::string& text) override {
+                set_step(text);
+                log_line("step: " + text);
+                emit("STATUS\t" + text);
+            }
+            void progress(double f) override { emit("PROGRESS\t" + std::to_string(static_cast<int>(f * 1000.0))); }
+            void row(int t, double tp, double s, bool ok, const std::string& note) override {
+                const std::string value = insfe::format_gpu_throughput(tp, ins_gpu_test_unit(t));
+                log_line(std::string("result: GPU | ") + ins_gpu_test_name(t) + " | " + fmt("%.6g ", tp) +
+                         ins_gpu_test_unit(t) + " | score " + fmt("%.1f", s) + (ok ? "" : " | " + note));
+                emit(std::string("ROW\tGPU\t") + ins_gpu_test_name(t) + "\t" + (ok ? value : "-") + "\t" +
+                     (ok && s > 0 ? fmt("%.0f", s) : "-") + "\t" + note);
+            }
+            void score(double value) override {
+                log_line("score: GPU " + fmt("%.1f", value));
+                emit("SCORE\tGPU\t" + (value > 0 ? fmt("%.0f", value) : std::string("uncalibrated")));
+            }
+            void raw(const std::string& json) override { log_line("raw gpu: " + json); }
+            bool cancelled() override { return false; }  // the GUI cancels by ending this process
+        } sink;
+        const insfe::GpuSuiteResult r = insfe::run_gpu_suite(device, sink);
+        log_line(std::string("done: valid=") + (r.valid ? "yes" : "no") + ", device " + r.device);
+        emit(std::string("DONE\t") + (r.valid ? "1" : "0"));
         return 0;
     }
 #endif
@@ -571,7 +590,7 @@ void draw_ui(float scale) {
     ImGui::SameLine(right);
     ImGui::BeginDisabled(g.gpus.empty());
     const bool runGpu = ImGui::Button("Run GPU benchmark", ImVec2(button, 0));
-    ImGui::TextDisabled("Scored: 1920x1080 offscreen, 15 s. Watch: a window, not scored.");
+    ImGui::TextDisabled("Scored: six subtests, about a minute. Watch: the scene in a window.");
     ImGui::SameLine(right);
     const bool watchGpu = ImGui::Button("Watch", ImVec2(button, 0));
     ImGui::EndDisabled();

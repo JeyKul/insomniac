@@ -32,4 +32,9 @@ object BenchmarkNative {
 
     /** surface == null: offscreen, scored. A Surface: Watch mode, presents to it. */
     external fun runGpuScene(width: Int, height: Int, warmupMs: Int, durationMs: Int, surface: android.view.Surface?): String
+    external fun runGpuTest(test: Int, warmupMs: Int, durationMs: Int): String
+    external fun getGpuTestCount(): Int
+    external fun getGpuTestName(test: Int): String
+    external fun getGpuTestUnit(test: Int): String
+    external fun gpuScore(test: Int, throughput: Double): Double
 }

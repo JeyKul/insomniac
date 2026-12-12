@@ -21,7 +21,9 @@ if(INS_BUILD_GPU AND NOT APPLE)
 endif()
 
 option(INS_BUILD_CLI "Build the desktop command-line benchmark" ON)
-if(INS_BUILD_CLI AND NOT IOS AND NOT ANDROID)
+# INS_ANDROID_CLI: the CLI for Android too, to run over adb (development aid).
+option(INS_ANDROID_CLI "Build the CLI for Android (adb shell)" OFF)
+if(INS_BUILD_CLI AND NOT IOS AND (NOT ANDROID OR INS_ANDROID_CLI))
     add_subdirectory(cli)
 endif()
 
