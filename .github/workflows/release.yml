@@ -1,0 +1,68 @@
+name: Release
+
+# Tag to publish:  v1.2.3-alpha.N  -> Alpha (pre-release)
+#                  v1.2.3-beta.N   -> Beta (pre-release)
+#                  v1.2.3          -> Release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  meta:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      version_code: ${{ steps.v.outputs.code }}
+      channel: ${{ steps.v.outputs.channel }}
+    steps:
+      - id: v
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          if [[ ! "$tag" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(-(alpha|beta|rc)\.([0-9]+))?$ ]]; then
+            echo "Tag must look like v1.2.3, v1.2.3-alpha.1, v1.2.3-beta.2 or v1.2.3-rc.1"; exit 1
+          fi
+          major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+          stage=${BASH_REMATCH[5]} n=${BASH_REMATCH[6]:-0}
+          # Android versionCode: MMmmpp * 100 + stage slot (alpha 1-39, beta 40-79, rc 80-98, final 99).
+          case "$stage" in
+            alpha) slot=$n; channel=Alpha ;;
+            beta)  slot=$((40 + n)); channel=Beta ;;
+            rc)    slot=$((80 + n)); channel="Release candidate" ;;
+            *)     slot=99; channel=Release ;;
+          esac
+          code=$(( (major * 10000 + minor * 100 + patch) * 100 + slot ))
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: meta
+    uses: ./.github/workflows/build.yml
+    secrets: inherit
+    with:
+      version: ${{ needs.meta.outputs.version }}
+      version_code: ${{ needs.meta.outputs.version_code }}
+
+  publish:
+    needs: [meta, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ needs.meta.outputs.channel }}
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          prerelease=""
+          [ "$CHANNEL" = "Release" ] || prerelease="--prerelease"
+          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" artifacts/* $prerelease \
+            --title "Insomniac $VERSION ($CHANNEL)" --generate-notes

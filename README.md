@@ -1,4 +1,40 @@
-# Insomniac 0.9.0 Beta
+# Insomniac
+
+CPU-throughput and memory benchmark with one native engine for **Android, Windows and Linux** (macOS/iOS planned). Every platform runs the same ten workloads from the same C++ source, with the same timing rules, dataset seeds, vendored zlib and compiler flags, and scores against the same Nokia 8 (Snapdragon 835) reference, so results are comparable across systems.
+
+## Downloads
+
+Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (single self-contained `insomniac.exe`), `insomniac-linux-x86_64.tar.gz`, `insomniac-android-<version>.apk`.
+
+Channels: tags `vX.Y.Z-alpha.N` → **Alpha**, `vX.Y.Z-beta.N` → **Beta** (both pre-releases), `vX.Y.Z` → **Release**.
+
+## Desktop CLI
+
+```text
+insomniac                 # multi-core suite, 4 s cooldowns, single-core suite (same as the app)
+insomniac --cooldown 0    # no rests between subtests
+insomniac --json run.json # save raw results
+insomniac info | memory | workload <id> [--cpu N]
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `core/` | Engine + C API (`core/include/insomniac/insomniac.h`). `workloads.inc` is the benchmark; `runner_linux.inc` (Linux/Android, hard affinity, hotplug-aware) and `runner_portable.inc` (Windows, Apple) only place threads. |
+| `android/` | Android app (Compose); `jni_bridge.cpp` wraps the C API. |
+| `cli/` | Desktop CLI. |
+| `third_party/zlib/` | zlib 1.3.1, built from source everywhere. |
+| `tests/` | Host tests incl. `hotplug_sim.sh` (simulated CPU hotplug). |
+| `docs/ROADMAP.md` | What's next. |
+
+Build: `cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ && cmake --build build && ctest --test-dir build`. Android: `cd android && ./gradlew assembleDebug`.
+
+---
+
+## Original 0.9.0 notes
+
+### Insomniac 0.9.0 Beta
 
 Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.0 is the first beta release and introduces a complete Jetpack Compose / Material 3 interface while retaining the existing native C++17 benchmark engine and the Nokia 8 Snapdragon 835 scoring reference introduced in 0.8.1.
 

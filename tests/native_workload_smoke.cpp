@@ -1,4 +1,5 @@
-#include "../app/src/main/cpp/benchmark_engine.cpp"
+#include "../core/src/engine.cpp"
+#include "../android/app/src/main/cpp/jni_bridge.cpp"
 #include <iostream>
 #include <iomanip>
 #include <sstream>

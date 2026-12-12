@@ -1,0 +1,11 @@
+add_executable(insomniac main.cpp)
+target_compile_features(insomniac PRIVATE cxx_std_17)
+target_link_libraries(insomniac PRIVATE insomniac_core)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # Portable across distros: only glibc is linked dynamically.
+    target_link_options(insomniac PRIVATE -static-libstdc++ -static-libgcc)
+endif()
+if(MINGW)
+    target_link_options(insomniac PRIVATE -static)
+endif()
+install(TARGETS insomniac RUNTIME DESTINATION .)

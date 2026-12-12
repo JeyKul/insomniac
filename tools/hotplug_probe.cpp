@@ -2,7 +2,8 @@
 //   hotplug_probe multi <workload>      runWorkload(..., targetCpu=-1)
 //   hotplug_probe single <workload> <cpu>
 //   hotplug_probe suite <cpu>           runSingleCoreSuite with short lanes
-#include "../app/src/main/cpp/benchmark_engine.cpp"
+#include "../core/src/engine.cpp"
+#include "../android/app/src/main/cpp/jni_bridge.cpp"
 #include <cstdio>
 #include <string>
 

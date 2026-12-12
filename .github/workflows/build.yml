@@ -1,0 +1,133 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      version_code:
+        type: string
+        required: true
+
+env:
+  VERSION: ${{ inputs.version || format('0.0.0-dev+{0}', github.run_number) }}
+  VERSION_CODE: ${{ inputs.version_code || '19' }}
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          # TODO(roadmap): arm64 via ubuntu-24.04-arm once confirmed for this private repo
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build cmake openjdk-17-jdk-headless python3
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DINS_ENGINE_VERSION="$VERSION"
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-${{ matrix.arch == 'arm64' && 'arm64' || 'amd64' }}
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Package
+        run: |
+          mkdir -p dist/insomniac-linux-${{ matrix.arch }}
+          cp build/cli/insomniac README.md dist/insomniac-linux-${{ matrix.arch }}/
+          tar -C dist -czf insomniac-linux-${{ matrix.arch }}.tar.gz insomniac-linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: insomniac-linux-${{ matrix.arch }}
+          path: insomniac-linux-${{ matrix.arch }}.tar.gz
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, ARM64]
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (clang-cl, static runtime)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -T ClangCL -DINS_BUILD_TESTS=OFF -DINS_ENGINE_VERSION="${{ env.VERSION }}"
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Check the exe has no non-system DLL dependencies
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -like '*Hostx64\x64*' | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents build\cli\Release\insomniac.exe | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+          $deps
+          $bad = $deps | Where-Object { $_ -notmatch '^(KERNEL32|ADVAPI32|USER32|ntdll|api-ms-win-core-.*)\.dll$' }
+          if ($bad) { throw "Unexpected DLL dependencies: $bad" }
+      - name: Smoke test
+        if: matrix.arch == 'x64'
+        run: build\cli\Release\insomniac.exe workload 2 --cpu 0
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "insomniac-windows-${{ matrix.arch }}".ToLower()
+          New-Item -ItemType Directory -Force dist\$name | Out-Null
+          Copy-Item build\cli\Release\insomniac.exe, README.md dist\$name\
+          Compress-Archive -Path dist\$name -DestinationPath "$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: insomniac-windows-${{ matrix.arch }}
+          path: insomniac-windows-*.zip
+
+  android:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Install NDK and CMake
+        run: sdkmanager "ndk;27.0.12077973" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0"
+      - name: Decode signing key
+        id: key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.INSOMNIAC_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build APK
+        working-directory: android
+        env:
+          INSOMNIAC_KEYSTORE: ${{ steps.key.outputs.path }}
+          INSOMNIAC_KEYSTORE_PASSWORD: ${{ secrets.INSOMNIAC_KEYSTORE_PASSWORD }}
+          INSOMNIAC_KEY_ALIAS: ${{ secrets.INSOMNIAC_KEY_ALIAS }}
+          INSOMNIAC_KEY_PASSWORD: ${{ secrets.INSOMNIAC_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          mkdir -p ../dist
+          props="-PinsVersionName=$VERSION -PinsVersionCode=$VERSION_CODE"
+          if [ -n "$INSOMNIAC_KEYSTORE" ]; then
+            ./gradlew --no-daemon assembleRelease $props
+            cp app/build/outputs/apk/release/*.apk ../dist/insomniac-android-${VERSION}.apk
+          else
+            # No release key configured: ship a debug-signed APK so it still
+            # installs. Its key changes per CI run, so updates between such
+            # builds need an uninstall first.
+            unset INSOMNIAC_KEYSTORE
+            ./gradlew --no-daemon assembleDebug $props
+            cp app/build/outputs/apk/debug/*.apk ../dist/insomniac-android-${VERSION}-debugsigned.apk
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: insomniac-android
+          path: dist/*.apk

@@ -7,7 +7,7 @@ The 0.9.0 source introduces a Compose/Material 3 presentation layer and new Scor
 Build from the extracted project root in PowerShell:
 
 ```powershell
-.\build-debug.ps1
+cd android; .\build-debug.ps1
 ```
 
 Install over the existing application using `adb install -r`; do not uninstall, so the existing history and preferences remain available. Confirm application ID `dev.nightshot.throughputbench`, version 0.9.0 and version code 19.
@@ -35,7 +35,7 @@ The host-native tests in `tests/native_workload_smoke.cpp` are regression checks
 ## 0.8.1 installation and scoring verification
 
 ```powershell
-.\build-debug.ps1
+cd android; .\build-debug.ps1
 ```
 
 1. Extract the archive to a project folder such as `C:\Users\fanve\Desktop\Insomniac-0.8.1`, open that root in PowerShell, and run the build script. Install over the existing app with `adb install -r`; do not uninstall. Confirm application ID `dev.nightshot.throughputbench` and About version 0.8.1 / code 18.
@@ -51,7 +51,7 @@ The host-native tests in `tests/native_workload_smoke.cpp` are regression checks
 The following 0.8.0 steps document the original raw-throughput validation build. They are retained for historical reference; the S8 calibration procedure below is obsolete and was superseded by the Nokia 8 baseline in 0.8.1.
 
 ```powershell
-.\build-debug.ps1
+cd android; .\build-debug.ps1
 ```
 
 1. Extract the archive to `C:\Users\fanve\Desktop\Insomniac-0.8.0`, open that project root in PowerShell, and run the build script below. Install the generated APK over the existing app with `adb install -r`; do not uninstall. Confirm application ID remains `dev.nightshot.throughputbench` and About reports version 0.8.0 / code 17.

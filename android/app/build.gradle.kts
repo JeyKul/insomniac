@@ -1,5 +1,9 @@
 import java.time.Instant
 
+// Release builds pass -PinsVersionName=<tag> -PinsVersionCode=<n> (see .github/workflows).
+val insVersionName = (project.findProperty("insVersionName") as String?) ?: "0.9.0"
+val insVersionCode = (project.findProperty("insVersionCode") as String?)?.toInt() ?: 19
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -20,8 +24,8 @@ android {
         applicationId = "dev.nightshot.throughputbench"
         minSdk = 24
         targetSdk = 28
-        versionCode = 19
-        versionName = "0.9.0"
+        versionCode = insVersionCode
+        versionName = insVersionName
 
         buildConfigField("String", "BUILD_DATE_UTC", "\"${Instant.now()}\"")
         buildConfigField("String", "ANDROID_GRADLE_PLUGIN_VERSION", "\"8.7.3\"")
@@ -41,8 +45,8 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-DNDEBUG")
-                arguments += listOf("-DANDROID_STL=c++_static")
+                cppFlags += listOf("-std=c++17", "-DNDEBUG")
+                arguments += listOf("-DANDROID_STL=c++_static", "-DINS_ENGINE_VERSION=$insVersionName")
             }
         }
     }
@@ -54,9 +58,23 @@ android {
         }
     }
 
+    // Release signing comes from CI secrets; local release builds stay unsigned.
+    val keystorePath = System.getenv("INSOMNIAC_KEYSTORE")
+    signingConfigs {
+        if (keystorePath != null) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = System.getenv("INSOMNIAC_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("INSOMNIAC_KEY_ALIAS")
+                keyPassword = System.getenv("INSOMNIAC_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            if (keystorePath != null) signingConfig = signingConfigs.getByName("release")
         }
         debug {
             isMinifyEnabled = false
