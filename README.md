@@ -4,7 +4,7 @@ CPU-throughput and memory benchmark with one native engine for **Android, Window
 
 ## Downloads
 
-Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (single self-contained `insomniac.exe`), `insomniac-linux-x86_64.tar.gz`, `insomniac-android-<version>.apk`.
+Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (single self-contained `insomniac.exe`), `insomniac-linux-x86_64.tar.gz` / `insomniac-linux-arm64.tar.gz`, `insomniac-android-<version>.apk`.
 
 Channels: tags `vX.Y.Z-alpha.N` → **Alpha**, `vX.Y.Z-beta.N` → **Beta** (both pre-releases), `vX.Y.Z` → **Release**.
 
