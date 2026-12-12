@@ -5,6 +5,13 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      version:
+        type: string
+        required: false
+      version_code:
+        type: string
+        required: false
   workflow_call:
     inputs:
       version:
