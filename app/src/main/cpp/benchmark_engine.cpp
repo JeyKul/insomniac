@@ -65,6 +65,131 @@ bool thread_is_pinned_exclusively_to(int cpu) {
     return CPU_COUNT(&effective) == 1 && CPU_ISSET(cpu, &effective);
 }
 
+std::vector<int> discover_online_cpus();
+
+// Hotplug governors (Qualcomm core_ctl/thermal hotplug, mpdecision, vendor
+// perf HALs) take cores fully offline when idle or warm. Linux rejects an
+// affinity mask containing only offline CPUs with EINVAL, and an app cannot
+// online a core itself; it can only create demand and wait. This spins one
+// unpinned helper per online CPU so the governor sees sustained load. It is
+// only ever active while waiting for a pin, never during warm-up or
+// measurement.
+class HotplugWakeLoad {
+public:
+    ~HotplugWakeLoad() { stop(); }
+
+    void start(const cpu_set_t* restoreMask) {
+        if (!helpers_.empty()) return;
+        stop_.store(false, std::memory_order_release);
+        const size_t count = std::max<size_t>(1, discover_online_cpus().size());
+        cpu_set_t mask{};
+        const bool haveMask = restoreMask != nullptr;
+        if (haveMask) mask = *restoreMask;
+        for (size_t i = 0; i < count; ++i) {
+            helpers_.emplace_back([this, mask, haveMask]() {
+                // Threads inherit the creator's mask; widen back to the
+                // original set so helpers are free to land on any online CPU.
+                if (haveMask) (void)sched_setaffinity(0, sizeof(mask), &mask);
+                uint64_t x = 0x9E3779B97F4A7C15ULL;
+                while (!stop_.load(std::memory_order_acquire)) {
+                    for (int i = 0; i < 20000; ++i) x = x * 6364136223846793005ULL + 1442695040888963407ULL;
+                }
+                g_sink.fetch_add(x, std::memory_order_relaxed);
+            });
+        }
+    }
+
+    void stop() {
+        stop_.store(true, std::memory_order_release);
+        for (auto& helper : helpers_) helper.join();
+        helpers_.clear();
+    }
+
+    bool used() const { return used_; }
+    void markUsed() { used_ = true; }
+
+private:
+    std::vector<std::thread> helpers_;
+    std::atomic<bool> stop_{false};
+    bool used_ = false;
+};
+
+struct ExclusivePinResult {
+    bool pinned = false;
+    bool cancelled = false;
+    bool wakeLoadUsed = false;
+    int attempts = 0;
+    int lastErrno = 0;
+    int cpuAfterPin = -1;
+    int maskCountAfterPin = -1;
+    int waitedMs = 0;
+};
+
+// How long a single-core run waits for its target CPU to accept an exclusive
+// affinity mask. Long enough for load-driven hotplug to online a core.
+constexpr int kExclusivePinWindowMs = 4000;
+
+// Pin the calling thread exclusively to `cpu`, confirming the scheduler has
+// actually migrated it. If the CPU is offline (EINVAL), drive wake load and
+// keep retrying until `windowMs` elapses. Benchmark work never runs here.
+ExclusivePinResult pin_exclusive_with_wakeup(int cpu, int windowMs,
+                                             const std::atomic<bool>* cancel) {
+    ExclusivePinResult result;
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return result;
+    cpu_set_t original{};
+    const bool originalKnown = sched_getaffinity(0, sizeof(original), &original) == 0;
+    cpu_set_t requested{};
+    CPU_ZERO(&requested);
+    CPU_SET(cpu, &requested);
+
+    HotplugWakeLoad wake;
+    const auto start = Clock::now();
+    const auto deadline = start + std::chrono::milliseconds(std::max(0, windowMs));
+    do {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            result.cancelled = true;
+            break;
+        }
+        ++result.attempts;
+        errno = 0;
+        if (sched_setaffinity(0, sizeof(requested), &requested) != 0) {
+            result.lastErrno = errno;
+            if (result.lastErrno == EINVAL && !result.wakeLoadUsed) {
+                wake.start(originalKnown ? &original : nullptr);
+                result.wakeLoadUsed = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            continue;
+        }
+        // A successful sched_setaffinity call can precede the actual
+        // migration. Wait to be observed on the requested CPU.
+        for (int check = 0; check < 50; ++check) {
+            cpu_set_t effective{};
+            if (sched_getaffinity(0, sizeof(effective), &effective) == 0) {
+                result.maskCountAfterPin = CPU_COUNT(&effective);
+                result.cpuAfterPin = sched_getcpu();
+                if (result.maskCountAfterPin == 1 && CPU_ISSET(cpu, &effective) &&
+                    result.cpuAfterPin == cpu) {
+                    result.pinned = true;
+                    result.lastErrno = 0;
+                    break;
+                }
+            }
+            sched_yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (!result.pinned) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    } while (!result.pinned && Clock::now() < deadline);
+
+    // Stop helpers before returning so they never overlap warm-up/measurement.
+    wake.stop();
+    result.waitedMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - start).count());
+    if (!result.pinned && originalKnown)
+        (void)sched_setaffinity(0, sizeof(original), &original);
+    return result;
+}
+
 // Frozen core-classifier kernels. These are deliberately kept separate from
 // the user-visible CPU benchmark suite so future suite changes cannot alter
 // LITTLE / BIG / PRIME classification. Do not bind these internal IDs to UI IDs.
@@ -2676,6 +2801,8 @@ std::string run_single_core_workload_json(
     int pinAttempts = 0;
     int cpuAfterPin = -1;
     int maskCountAfterPin = -1;
+    bool wakeLoadUsed = false;
+    int pinWaitMs = 0;
     int cpuAtWarmupStart = -1;
     int cpuAtWarmupEnd = -1;
     int maskCountAtWarmupEnd = -1;
@@ -2695,33 +2822,19 @@ std::string run_single_core_workload_json(
             sched_getaffinity(0, sizeof(originalAffinity), &originalAffinity) == 0;
         if (originalAffinityKnown) originalMaskCount = CPU_COUNT(&originalAffinity);
 
-        cpu_set_t requested{};
-        CPU_ZERO(&requested);
-        CPU_SET(targetCpu, &requested);
         // Retry only the affinity operation. Never execute benchmark work on
         // an arbitrary CPU while waiting for the requested CPU to become
-        // schedulable. This is important for both score integrity and the
-        // visible per-core usage trace.
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            ++pinAttempts;
-            errno = 0;
-            if (sched_setaffinity(0, sizeof(requested), &requested) == 0) {
-                cpu_set_t effective{};
-                if (sched_getaffinity(0, sizeof(effective), &effective) == 0) {
-                    maskCountAfterPin = CPU_COUNT(&effective);
-                    cpuAfterPin = sched_getcpu();
-                    if (maskCountAfterPin == 1 && CPU_ISSET(targetCpu, &effective) &&
-                        cpuAfterPin == targetCpu && thread_is_pinned_exclusively_to(targetCpu)) {
-                        pinSucceeded = true;
-                        break;
-                    }
-                }
-                pinErrno = 0;
-            } else {
-                pinErrno = errno;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        }
+        // schedulable (it may be hotplugged off). This is important for both
+        // score integrity and the visible per-core usage trace.
+        const ExclusivePinResult pin =
+            pin_exclusive_with_wakeup(targetCpu, kExclusivePinWindowMs, nullptr);
+        pinAttempts = pin.attempts;
+        pinErrno = pin.lastErrno;
+        cpuAfterPin = pin.cpuAfterPin;
+        maskCountAfterPin = pin.maskCountAfterPin;
+        wakeLoadUsed = pin.wakeLoadUsed;
+        pinWaitMs = pin.waitedMs;
+        pinSucceeded = pin.pinned && thread_is_pinned_exclusively_to(targetCpu);
 
         if (!pinSucceeded) {
             ready.store(1, std::memory_order_release);
@@ -2783,6 +2896,8 @@ std::string run_single_core_workload_json(
                 << ",\"affinityMaskCountAfterPin\":" << maskCountAfterPin
                 << ",\"pinAttempts\":" << pinAttempts
                 << ",\"pinErrno\":" << pinErrno
+                << ",\"wakeLoadUsed\":" << (wakeLoadUsed ? "true" : "false")
+                << ",\"pinWaitMs\":" << pinWaitMs
                 << ",\"error\":\"exclusive_affinity_not_obtained\"}";
         return failure.str();
     }
@@ -2836,6 +2951,8 @@ std::string run_single_core_workload_json(
          << ",\"executionCpuAtWarmupEnd\":" << cpuAtWarmupEnd
          << ",\"pinAttempts\":" << pinAttempts
          << ",\"pinErrno\":" << pinErrno
+         << ",\"wakeLoadUsed\":" << (wakeLoadUsed ? "true" : "false")
+         << ",\"pinWaitMs\":" << pinWaitMs
          << ",\"elapsedSeconds\":" << seconds
          << ",\"error\":\"" << validationError << "\"}";
     return json.str();
@@ -2919,49 +3036,15 @@ std::string run_single_core_suite_json(
         const bool originalAffinityKnown =
             sched_getaffinity(0, sizeof(originalAffinity), &originalAffinity) == 0;
         const int originalMaskCount = originalAffinityKnown ? CPU_COUNT(&originalAffinity) : -1;
-        cpu_set_t requested{};
-        CPU_ZERO(&requested);
-        CPU_SET(targetCpu, &requested);
-
-        int pinErrno = 0;
-        int pinAttempts = 0;
-        int cpuAfterPin = -1;
-        int maskCountAfterPin = -1;
-        bool pinSucceeded = false;
-        bool cancelled = false;
-        for (int attempt = 0; attempt < 20 && !pinSucceeded; ++attempt) {
-            if (g_cancelSingleCoreSuite.load(std::memory_order_acquire)) {
-                cancelled = true;
-                break;
-            }
-            ++pinAttempts;
-            errno = 0;
-            if (sched_setaffinity(0, sizeof(requested), &requested) != 0) {
-                pinErrno = errno;
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
-                continue;
-            }
-
-            // A successful sched_setaffinity call can precede the scheduler's
-            // actual migration of the calling task. Wait for the worker to be
-            // observed on the requested CPU instead of treating that transient
-            // state as an affinity failure.
-            for (int migrationCheck = 0; migrationCheck < 50; ++migrationCheck) {
-                cpu_set_t effective{};
-                if (sched_getaffinity(0, sizeof(effective), &effective) == 0) {
-                    maskCountAfterPin = CPU_COUNT(&effective);
-                    cpuAfterPin = sched_getcpu();
-                    if (maskCountAfterPin == 1 && CPU_ISSET(targetCpu, &effective) &&
-                        cpuAfterPin == targetCpu && thread_is_pinned_exclusively_to(targetCpu)) {
-                        pinSucceeded = true;
-                        break;
-                    }
-                }
-                sched_yield();
-                std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            }
-            if (!pinSucceeded) std::this_thread::sleep_for(std::chrono::milliseconds(25));
-        }
+        // Wait for the target CPU even if it is currently hotplugged off.
+        const ExclusivePinResult pin = pin_exclusive_with_wakeup(
+            targetCpu, kExclusivePinWindowMs, &g_cancelSingleCoreSuite);
+        const int pinErrno = pin.lastErrno;
+        const int pinAttempts = pin.attempts;
+        const int cpuAfterPin = pin.cpuAfterPin;
+        const int maskCountAfterPin = pin.maskCountAfterPin;
+        const bool pinSucceeded = pin.pinned && thread_is_pinned_exclusively_to(targetCpu);
+        bool cancelled = pin.cancelled;
 
         std::ostringstream json;
         json << "{\"targetCpu\":" << targetCpu
@@ -2973,6 +3056,8 @@ std::string run_single_core_suite_json(
              << ",\"pinErrno\":" << pinErrno
              << ",\"executionCpuAfterPin\":" << cpuAfterPin
              << ",\"affinityMaskCountAfterPin\":" << maskCountAfterPin
+             << ",\"wakeLoadUsed\":" << (pin.wakeLoadUsed ? "true" : "false")
+             << ",\"pinWaitMs\":" << pin.waitedMs
              << ",\"results\":[";
 
         bool allLanesValid = pinSucceeded;
@@ -3168,8 +3253,18 @@ Java_dev_nightshot_throughputbench_BenchmarkNative_runWorkload(
         return env->NewStringUTF(result.c_str());
     }
 
-    // The multi-core runner keeps its one-worker-per-possible-CPU design.
-    cpus = possibleCpus;
+    // One worker per possible CPU that is physically present. 'possible' can
+    // list CPU IDs that do not exist on this SoC; those could never be woken.
+    const CpuInventorySource present = discover_present_cpus();
+    if (present.presenceKnown && !present.ids.empty()) {
+        std::vector<int> filtered;
+        for (int cpu : possibleCpus)
+            if (std::binary_search(present.ids.begin(), present.ids.end(), cpu)) filtered.push_back(cpu);
+        if (!filtered.empty()) cpus = filtered;
+        else cpus = possibleCpus;
+    } else {
+        cpus = possibleCpus;
+    }
     if (cpus.empty()) {
         return env->NewStringUTF(
             "{\"ok\":false,\"throughput\":0,\"affinityApplied\":false,"
@@ -3185,35 +3280,46 @@ Java_dev_nightshot_throughputbench_BenchmarkNative_runWorkload(
             "\"error\":\"possible_cpu_count_exceeds_cpu_setsize\"}");
     }
 
-    const int threads = static_cast<int>(cpus.size());
+    const int candidates = static_cast<int>(cpus.size());
     std::atomic<uint64_t> total{0};
-    std::atomic<int> pinOk{1};
     std::atomic<int> ready{0};
     std::atomic<int> activationPinned{0};
+    std::atomic<int> activationAck{0};
     std::atomic<int> warmupReady{0};
     std::atomic<bool> beginActivation{false};
+    std::atomic<bool> stopActivation{false};
     std::atomic<bool> beginWarmup{false};
     std::atomic<bool> abortRun{false};
     std::atomic<bool> beginMeasure{false};
-    std::atomic<int> workerPlacementOk{1};
-    std::vector<int> observedCpus(static_cast<size_t>(threads), -1);
-    std::vector<int> observedCpusEnd(static_cast<size_t>(threads), -1);
-    std::vector<int> observedWarmupEnd(static_cast<size_t>(threads), -1);
-    std::vector<Clock::time_point> workerStarts(static_cast<size_t>(threads));
-    std::vector<Clock::time_point> workerEnds(static_cast<size_t>(threads));
+    std::vector<char> pinnedFlag(static_cast<size_t>(candidates), 0);
+    std::vector<int> pinErrnos(static_cast<size_t>(candidates), 0);
+    std::vector<char> lostFlag(static_cast<size_t>(candidates), 0);
+    std::vector<int> observedCpus(static_cast<size_t>(candidates), -1);
+    std::vector<int> observedCpusEnd(static_cast<size_t>(candidates), -1);
+    std::vector<int> observedWarmupEnd(static_cast<size_t>(candidates), -1);
+    std::vector<Clock::time_point> workerStarts(static_cast<size_t>(candidates));
+    std::vector<Clock::time_point> workerEnds(static_cast<size_t>(candidates));
     std::vector<std::thread> pool;
-    pool.reserve(static_cast<size_t>(threads));
-    Clock::time_point activationEnd;
+    pool.reserve(static_cast<size_t>(candidates));
     Clock::time_point warmupEnd;
     Clock::time_point end;
 
-    const int activationMs = 2500;
+    // Activation: every worker runs its workload while retrying its pin, so
+    // hotplug governors see all-core demand and online parked cores. Stop as
+    // soon as every core is pinned; otherwise keep waiting after the minimum
+    // window while cores are still coming online, up to a hard cap. Cores
+    // that never come online are excluded and reported instead of failing
+    // the whole run.
+    constexpr int kActivationMinMs = 4000;  // only reached when some core is still offline
+    constexpr int kActivationSettleMs = 1000;
+    constexpr int kActivationMaxMs = 8000;
     constexpr int activationSliceMs = 25;
     constexpr int pinRetryMs = 50;
 
-    for (int t = 0; t < threads; ++t) {
+    for (int t = 0; t < candidates; ++t) {
         const int requestedCpu = cpus[static_cast<size_t>(t)];
         pool.emplace_back([&, t, requestedCpu]() {
+            const size_t slot = static_cast<size_t>(t);
             CpuSuiteWorkload prepared(workload, static_cast<uint64_t>(t + 1));
             ready.fetch_add(1, std::memory_order_release);
             while (!beginActivation.load(std::memory_order_acquire))
@@ -3221,78 +3327,120 @@ Java_dev_nightshot_throughputbench_BenchmarkNative_runWorkload(
 
             bool pinned = false;
             auto nextPinAttempt = Clock::now();
-            while (!beginWarmup.load(std::memory_order_acquire) && Clock::now() < activationEnd) {
+            while (!stopActivation.load(std::memory_order_acquire)) {
                 const auto now = Clock::now();
                 if (!pinned && now >= nextPinAttempt) {
-                    // Multi-core activation deliberately drives all possible
-                    // CPUs in parallel so kernel hotplug policy can bring them
-                    // online. Unlike the single-core path, this is intentional.
+                    errno = 0;
                     pinned = pin_thread(requestedCpu);
+                    if (!pinned) pinErrnos[slot] = errno;
                     nextPinAttempt = now + std::chrono::milliseconds(pinRetryMs);
-                    if (pinned)
+                    if (pinned) {
+                        pinErrnos[slot] = 0;
                         activationPinned.fetch_add(1, std::memory_order_release);
+                    }
                 }
-                const auto sliceEnd = std::min(
-                    activationEnd,
-                    Clock::now() + std::chrono::milliseconds(activationSliceMs));
-                (void)prepared.runUntil(sliceEnd);
+                (void)prepared.runUntil(Clock::now() + std::chrono::milliseconds(activationSliceMs));
             }
+            pinnedFlag[slot] = pinned ? 1 : 0;
+            activationAck.fetch_add(1, std::memory_order_acq_rel);
+            // Unpinned workers leave so they cannot steal time from measured cores.
+            if (!pinned) return;
 
-            if (!pinned || abortRun.load(std::memory_order_acquire)) return;
             while (!beginWarmup.load(std::memory_order_acquire))
                 std::this_thread::yield();
             if (abortRun.load(std::memory_order_acquire)) return;
 
             (void)prepared.runUntil(warmupEnd);
-            observedWarmupEnd[static_cast<size_t>(t)] = sched_getcpu();
-            if (observedWarmupEnd[static_cast<size_t>(t)] != requestedCpu)
-                workerPlacementOk.store(0, std::memory_order_relaxed);
+            observedWarmupEnd[slot] = sched_getcpu();
             warmupReady.fetch_add(1, std::memory_order_release);
 
             while (!beginMeasure.load(std::memory_order_acquire))
                 std::this_thread::yield();
-            observedCpus[static_cast<size_t>(t)] = sched_getcpu();
-            if (observedCpus[static_cast<size_t>(t)] != requestedCpu)
-                workerPlacementOk.store(0, std::memory_order_relaxed);
-            workerStarts[static_cast<size_t>(t)] = Clock::now();
+            observedCpus[slot] = sched_getcpu();
+            workerStarts[slot] = Clock::now();
             total.fetch_add(prepared.runUntil(end), std::memory_order_relaxed);
-            observedCpusEnd[static_cast<size_t>(t)] = sched_getcpu();
-            if (observedCpusEnd[static_cast<size_t>(t)] != requestedCpu)
-                workerPlacementOk.store(0, std::memory_order_relaxed);
-            workerEnds[static_cast<size_t>(t)] = Clock::now();
+            observedCpusEnd[slot] = sched_getcpu();
+            workerEnds[slot] = Clock::now();
+            // If the core was hotplugged out mid-run the kernel migrated this
+            // thread and widened its mask; the measurement is contaminated.
+            if (observedWarmupEnd[slot] != requestedCpu || observedCpus[slot] != requestedCpu ||
+                observedCpusEnd[slot] != requestedCpu || !thread_is_pinned_exclusively_to(requestedCpu))
+                lostFlag[slot] = 1;
         });
     }
 
-    while (ready.load(std::memory_order_acquire) < threads)
+    while (ready.load(std::memory_order_acquire) < candidates)
         std::this_thread::yield();
-    activationEnd = Clock::now() + std::chrono::milliseconds(activationMs);
+    const auto activationStart = Clock::now();
     beginActivation.store(true, std::memory_order_release);
-    while (activationPinned.load(std::memory_order_acquire) < threads && Clock::now() < activationEnd)
+    int lastPinned = 0;
+    auto lastPinChange = activationStart;
+    while (true) {
+        const int pinnedNow = activationPinned.load(std::memory_order_acquire);
+        const auto now = Clock::now();
+        if (pinnedNow >= candidates) break;
+        if (pinnedNow != lastPinned) {
+            lastPinned = pinnedNow;
+            lastPinChange = now;
+        }
+        const auto elapsed = now - activationStart;
+        if (elapsed >= std::chrono::milliseconds(kActivationMaxMs)) break;
+        if (elapsed >= std::chrono::milliseconds(kActivationMinMs) &&
+            now - lastPinChange >= std::chrono::milliseconds(kActivationSettleMs)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    stopActivation.store(true, std::memory_order_release);
+    while (activationAck.load(std::memory_order_acquire) < candidates)
         std::this_thread::yield();
+    const int activationMs = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - activationStart).count());
 
-    const bool allTargetsPinned = activationPinned.load(std::memory_order_acquire) == threads;
-    if (!allTargetsPinned) {
-        pinOk.store(0, std::memory_order_relaxed);
+    std::vector<int> active;       // indices into cpus
+    std::vector<int> unavailable;  // CPU IDs that never accepted affinity
+    for (int t = 0; t < candidates; ++t) {
+        if (pinnedFlag[static_cast<size_t>(t)]) active.push_back(t);
+        else unavailable.push_back(cpus[static_cast<size_t>(t)]);
+    }
+
+    auto writeIntList = [](std::ostringstream& out, const std::vector<int>& values) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            if (i) out << ",";
+            out << values[i];
+        }
+    };
+    auto writeCommon = [&](std::ostringstream& out) {
+        out << ",\"activationMs\":" << activationMs
+            << ",\"cpuListSource\":\"" << cpuListSource << "\""
+            << ",\"requestedCpus\":[";
+        writeIntList(out, cpus);
+        out << "],\"unavailableCpus\":[";
+        writeIntList(out, unavailable);
+        out << "],\"unavailablePinErrnos\":[";
+        bool first = true;
+        for (int t = 0; t < candidates; ++t) {
+            if (pinnedFlag[static_cast<size_t>(t)]) continue;
+            if (!first) out << ",";
+            first = false;
+            out << pinErrnos[static_cast<size_t>(t)];
+        }
+        out << "],\"degraded\":" << (unavailable.empty() ? "false" : "true");
+    };
+
+    if (active.empty()) {
         abortRun.store(true, std::memory_order_release);
         beginWarmup.store(true, std::memory_order_release);
         for (auto& worker : pool) worker.join();
-
         std::ostringstream failure;
         failure << "{\"ok\":false,\"throughput\":0,\"affinityApplied\":false"
-                << ",\"threadsUsed\":" << threads
-                << ",\"activationMs\":" << activationMs
-                << ",\"cpuListSource\":\"" << cpuListSource << "\""
-                << ",\"executionCpu\":-1,\"targetCpus\":[";
-        for (size_t i = 0; i < cpus.size(); ++i) {
-            if (i) failure << ",";
-            failure << cpus[i];
-        }
-        failure << "],\"executionCpus\":[],\"executionCpusEnd\":[]"
-                << ",\"warmupCpusEnd\":[],\"error\":\"possible_cpu_activation_failed\"}";
+                << ",\"threadsUsed\":0";
+        writeCommon(failure);
+        failure << ",\"executionCpu\":-1,\"targetCpus\":[],\"executionCpus\":[],\"executionCpusEnd\":[]"
+                << ",\"warmupCpusEnd\":[],\"error\":\"no_cpu_could_be_activated\"}";
         const std::string result = failure.str();
         return env->NewStringUTF(result.c_str());
     }
 
+    const int threads = static_cast<int>(active.size());
     const int warmup = std::max(0, std::min(4000, static_cast<int>(warmupMs)));
     const int duration = std::max(2000, std::min(15000, static_cast<int>(durationMs)));
     warmupEnd = Clock::now() + std::chrono::milliseconds(warmup);
@@ -3303,48 +3451,47 @@ Java_dev_nightshot_throughputbench_BenchmarkNative_runWorkload(
     beginMeasure.store(true, std::memory_order_release);
     for (auto& worker : pool) worker.join();
 
-    auto firstStart = workerStarts.front();
-    auto lastEnd = workerEnds.front();
-    for (int t = 1; t < threads; ++t) {
-        firstStart = std::min(firstStart, workerStarts[static_cast<size_t>(t)]);
-        lastEnd = std::max(lastEnd, workerEnds[static_cast<size_t>(t)]);
+    std::vector<int> targetCpus, execStart, execEnd, warmEnd, lost;
+    auto firstStart = workerStarts[static_cast<size_t>(active.front())];
+    auto lastEnd = workerEnds[static_cast<size_t>(active.front())];
+    for (int t : active) {
+        const size_t slot = static_cast<size_t>(t);
+        targetCpus.push_back(cpus[slot]);
+        execStart.push_back(observedCpus[slot]);
+        execEnd.push_back(observedCpusEnd[slot]);
+        warmEnd.push_back(observedWarmupEnd[slot]);
+        if (lostFlag[slot]) lost.push_back(cpus[slot]);
+        firstStart = std::min(firstStart, workerStarts[slot]);
+        lastEnd = std::max(lastEnd, workerEnds[slot]);
     }
     const double seconds = std::chrono::duration<double>(lastEnd - firstStart).count();
     const double throughput = seconds <= 0.0
         ? 0.0 : static_cast<double>(total.load(std::memory_order_relaxed)) / seconds;
+    const bool placementOk = lost.empty();
+    const char* error = !placementOk ? "cpu_went_offline_during_run" : "";
 
     std::ostringstream json;
     json << std::fixed << std::setprecision(6)
-         << "{\"ok\":" << ((pinOk.load() && workerPlacementOk.load() && total.load() > 0) ? "true" : "false")
+         << "{\"ok\":" << ((placementOk && total.load() > 0) ? "true" : "false")
          << ",\"throughput\":" << throughput
-         << ",\"affinityApplied\":" << ((pinOk.load() && workerPlacementOk.load()) ? "true" : "false")
-         << ",\"threadsUsed\":" << threads
-         << ",\"activationMs\":" << activationMs
-         << ",\"cpuListSource\":\"" << cpuListSource << "\""
-         << ",\"warmupMs\":" << warmup
+         << ",\"affinityApplied\":" << (placementOk ? "true" : "false")
+         << ",\"threadsUsed\":" << threads;
+    writeCommon(json);
+    json << ",\"warmupMs\":" << warmup
          << ",\"measuredDurationMs\":" << duration
-         << ",\"executionCpu\":" << (observedCpus.empty() ? -1 : observedCpus[0])
+         << ",\"executionCpu\":" << execStart.front()
          << ",\"targetCpus\":[";
-    for (size_t i = 0; i < cpus.size(); ++i) {
-        if (i) json << ",";
-        json << cpus[i];
-    }
+    writeIntList(json, targetCpus);
     json << "],\"executionCpus\":[";
-    for (size_t i = 0; i < observedCpus.size(); ++i) {
-        if (i) json << ",";
-        json << observedCpus[i];
-    }
+    writeIntList(json, execStart);
     json << "],\"executionCpusEnd\":[";
-    for (size_t i = 0; i < observedCpusEnd.size(); ++i) {
-        if (i) json << ",";
-        json << observedCpusEnd[i];
-    }
+    writeIntList(json, execEnd);
     json << "],\"warmupCpusEnd\":[";
-    for (size_t i = 0; i < observedWarmupEnd.size(); ++i) {
-        if (i) json << ",";
-        json << observedWarmupEnd[i];
-    }
-    json << "],\"elapsedSeconds\":" << seconds << "}";
+    writeIntList(json, warmEnd);
+    json << "],\"lostCpus\":[";
+    writeIntList(json, lost);
+    json << "],\"elapsedSeconds\":" << seconds
+         << ",\"error\":\"" << error << "\"}";
     const std::string result = json.str();
     return env->NewStringUTF(result.c_str());
 }

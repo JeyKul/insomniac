@@ -143,7 +143,9 @@ class MainActivity : ComponentActivity() {
         val affinityMaskAtWarmupEnd: Int = -1,
         val affinityMaskAtMeasureStart: Int = -1,
         val affinityMaskAtMeasureEnd: Int = -1,
-        val nativeAffinityError: String = ""
+        val nativeAffinityError: String = "",
+        // CPUs the kernel kept offline (hotplug) during a multi-core run.
+        val unavailableCpus: List<Int> = emptyList()
     ) {
         val isMulti: Boolean get() = mode == "MULTI"
         val valid: Boolean
@@ -1133,12 +1135,19 @@ class MainActivity : ComponentActivity() {
                             completed,
                             taskCount
                         )
-                        val data = JSONObject(
+                        var data = JSONObject(
                             BenchmarkNative.runWorkload(
                                 workload.id, threadCount,
                                 2000, 2000, -1
                             )
                         )
+                        // A core hotplugged out mid-measurement invalidates the
+                        // sample; rerun once after a short rest.
+                        if (!cancelRequested && data.optString("error") == "cpu_went_offline_during_run" &&
+                            coolDownMillis(1000L, "A core went offline · retrying", completed, taskCount)
+                        ) {
+                            data = JSONObject(BenchmarkNative.runWorkload(workload.id, threadCount, 2000, 2000, -1))
+                        }
                         val targetArray = data.optJSONArray("targetCpus")
                         val benchmarkCpus = if (targetArray != null) {
                             (0 until targetArray.length()).mapNotNull { index ->
@@ -1343,7 +1352,8 @@ class MainActivity : ComponentActivity() {
             affinityMaskAtWarmupEnd = data.optInt("affinityMaskCountAtWarmupEnd", -1),
             affinityMaskAtMeasureStart = data.optInt("affinityMaskCountAtMeasureStart", -1),
             affinityMaskAtMeasureEnd = data.optInt("affinityMaskCountAtMeasureEnd", -1),
-            nativeAffinityError = data.optString("error", "")
+            nativeAffinityError = data.optString("error", ""),
+            unavailableCpus = intList(data.optJSONArray("unavailableCpus"))
         )
     }
 
@@ -1370,6 +1380,7 @@ class MainActivity : ComponentActivity() {
             .put("affinityMaskCountAtMeasureStart", result.affinityMaskAtMeasureStart)
             .put("affinityMaskCountAtMeasureEnd", result.affinityMaskAtMeasureEnd)
             .put("nativeAffinityError", result.nativeAffinityError)
+            .put("unavailableCpus", JSONArray(result.unavailableCpus))
             .put("measurementEngine", when {
                 isScoreBuilder -> "TB-9.0-SCORE-BUILDER"
                 isDeveloperOverride -> "TB-9.0-OVERRIDE"
@@ -1377,6 +1388,11 @@ class MainActivity : ComponentActivity() {
             })
             .put("normalizedScore", if (result.valid) Baseline.score(this, result.workloadId, result.throughput) ?: JSONObject.NULL else JSONObject.NULL)
             .put("scoreVersion", Baseline.VERSION)
+    }
+
+    private fun intList(array: JSONArray?): List<Int> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { array.optInt(it, -1).takeIf { id -> id >= 0 } }
     }
 
     private fun parseCpuResult(item: JSONObject): CpuResult {
@@ -1416,7 +1432,8 @@ class MainActivity : ComponentActivity() {
             affinityMaskAtWarmupEnd = item.optInt("affinityMaskCountAtWarmupEnd", -1),
             affinityMaskAtMeasureStart = item.optInt("affinityMaskCountAtMeasureStart", -1),
             affinityMaskAtMeasureEnd = item.optInt("affinityMaskCountAtMeasureEnd", -1),
-            nativeAffinityError = item.optString("nativeAffinityError", item.optString("error", ""))
+            nativeAffinityError = item.optString("nativeAffinityError", item.optString("error", "")),
+            unavailableCpus = intList(item.optJSONArray("unavailableCpus"))
         )
     }
 
@@ -1512,6 +1529,8 @@ class MainActivity : ComponentActivity() {
             result.cpuId != null && result.executionCpu != result.cpuId ->
                 "CPU mismatch · requested ${result.cpuId}, observed ${result.executionCpu}"
             result.cpuId != null -> "Pinned to CPU ${result.executionCpu} · ${result.coreTier}"
+            result.executionCpus.isNotEmpty() && result.unavailableCpus.isNotEmpty() ->
+                "Ran on ${result.executionCpus.distinct().size} cores · CPUs ${result.unavailableCpus.joinToString()} stayed offline (hotplug)"
             result.executionCpus.isNotEmpty() ->
                 "Workers observed on CPUs ${result.executionCpus.distinct().sorted().joinToString()} · end ${result.executionCpusEnd.distinct().sorted().joinToString()}"
             else -> "Affinity applied · worker CPU not recorded"
