@@ -12,6 +12,7 @@ import android.opengl.GLES20
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.WindowManager
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
@@ -54,7 +55,14 @@ class MainActivity : ComponentActivity() {
     private var scoreBuilderStartElapsedMs = 0L
     private val scoreBuilderBest = linkedMapOf<Pair<String, Int>, CpuResult>()
 
+    // Any benchmark run keeps the screen awake (a sleeping phone throttles and
+    // parks cores mid-run) and dims this window to cut heat and power.
     @Volatile private var running = false
+        set(value) {
+            field = value
+            runOnUiThread { applyBenchmarkWakeState(value) }
+        }
+    private var brightnessBeforeRun: Float? = null
     @Volatile private var cancelRequested = false
     @Volatile private var startupGeneration = 0
     private val coreProfiles = linkedMapOf<Int, CoreProfile>()
@@ -771,6 +779,20 @@ class MainActivity : ComponentActivity() {
             else startCpuBenchmark(includeMulti = true, includeSingle = true)
         }
         addAction("Benchmark history") { showHistory() }
+    }
+
+    private fun applyBenchmarkWakeState(active: Boolean) {
+        val attrs = window.attributes
+        if (active) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            if (brightnessBeforeRun == null) brightnessBeforeRun = attrs.screenBrightness
+            attrs.screenBrightness = 0.05f  // window-only override, no permission needed
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            brightnessBeforeRun?.let { attrs.screenBrightness = it }
+            brightnessBeforeRun = null
+        }
+        window.attributes = attrs
     }
 
     private fun readCpuInventory(): List<Cpu> {

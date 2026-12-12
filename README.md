@@ -4,7 +4,7 @@ CPU-throughput and memory benchmark with one native engine for **Android, Window
 
 ## Downloads
 
-Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (single self-contained `insomniac.exe`), `insomniac-linux-x86_64.tar.gz` / `insomniac-linux-arm64.tar.gz`, `insomniac-android-<version>.apk`.
+Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (`Insomniac.exe` GUI for Windows 7+ and `insomniac-cli.exe`, both single self-contained files), `insomniac-linux-x86_64.tar.gz` / `insomniac-linux-arm64.tar.gz`, `insomniac-android-<version>.apk`.
 
 Channels: tags `vX.Y.Z-alpha.N` → **Alpha**, `vX.Y.Z-beta.N` → **Beta** (both pre-releases), `vX.Y.Z` → **Release**.
 
@@ -24,6 +24,8 @@ insomniac info | memory | workload <id> [--cpu N]
 | `core/` | Engine + C API (`core/include/insomniac/insomniac.h`). `workloads.inc` is the benchmark; `runner_linux.inc` (Linux/Android, hard affinity, hotplug-aware) and `runner_portable.inc` (Windows, Apple) only place threads. |
 | `android/` | Android app (Compose); `jni_bridge.cpp` wraps the C API. |
 | `cli/` | Desktop CLI. |
+| `gui/windows/` | Win32 GUI (Windows 7+, system DLLs only). Benchmarks run in a worker process; crashes are logged to `%LOCALAPPDATA%\Insomniac\logs` and reported without closing the window. |
+| `frontend/` | Benchmark sequence shared by the CLI and GUI (same as the Android app). |
 | `third_party/zlib/` | zlib 1.3.1, built from source everywhere. |
 | `tests/` | Host tests incl. `hotplug_sim.sh` (simulated CPU hotplug). |
 | `docs/ROADMAP.md` | What's next. |

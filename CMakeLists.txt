@@ -7,11 +7,21 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+if(WIN32)
+    # Target Windows 7 APIs everywhere so nothing newer is linked by accident;
+    # newer features (EcoQoS opt-out) are resolved at runtime.
+    add_compile_definitions(_WIN32_WINNT=0x0601 WINVER=0x0601 NTDDI_VERSION=0x06010000)
+endif()
+
 add_subdirectory(core)
 
 option(INS_BUILD_CLI "Build the desktop command-line benchmark" ON)
 if(INS_BUILD_CLI AND NOT IOS AND NOT ANDROID)
     add_subdirectory(cli)
+endif()
+
+if(WIN32)
+    add_subdirectory(gui/windows)
 endif()
 
 option(INS_BUILD_TESTS "Build host regression tests" ON)

@@ -1,6 +1,8 @@
 # Roadmap
 
 ## Done
+- Windows GUI (Win32, Windows 7+, crash-isolated worker process, run logs with system info).
+- Android keeps the screen awake and dims it during benchmark runs.
 - Hotplug-safe CPU runners (multi-core runs on the cores that come online,
   single-core waits up to 4 s with wake load). See `tests/hotplug_sim.sh`.
 - Shared engine (`core/`) used by Android and the desktop CLI; vendored zlib
@@ -9,11 +11,12 @@
   Tags `vX.Y.Z-alpha.N` / `-beta.N` / `X.Y.Z` publish to GitHub Releases.
 
 ## Next
+- Pin one LLVM/clang version across all CI builds (Android NDK, clang-cl, Linux) so codegen matches exactly.
+- Engine-owned allocator for workloads that allocate (route planning, network sim) so OS heap speed does not skew results.
 - **Android release signing key**: add repo secrets
   `INSOMNIAC_KEYSTORE_BASE64`, `INSOMNIAC_KEYSTORE_PASSWORD`, `INSOMNIAC_KEY_ALIAS`,
   `INSOMNIAC_KEY_PASSWORD`. Until then CI ships a debug-signed APK whose key
   changes per run (updates need an uninstall).
-- Windows GUI front end (currently CLI only).
 
 ## Lowest priority (deferred)
 - **macOS**: universal CLI build. `runner_portable.inc` already supports Apple

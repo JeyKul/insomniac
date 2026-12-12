@@ -2,6 +2,7 @@
 // sequence and defaults as the Android app: multi-core suite, cooldown, then
 // the single-core suite on the strongest core, scored against the Nokia 8.
 #include "insomniac/insomniac.h"
+#include "insomniac_frontend.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -14,27 +15,9 @@
 #include <vector>
 
 namespace {
-
-struct Json {
-    explicit Json(char* raw) : text(raw ? raw : "") { ins_free(raw); }
-    std::string text;
-
-    double num(const char* key, double fallback = NAN, size_t from = 0) const {
-        const std::string marker = std::string("\"") + key + "\":";
-        const size_t at = text.find(marker, from);
-        return at == std::string::npos ? fallback : std::strtod(text.c_str() + at + marker.size(), nullptr);
-    }
-    bool flag(const char* key) const {
-        return text.find(std::string("\"") + key + "\":true") != std::string::npos;
-    }
-    std::string str(const char* key) const {
-        const std::string marker = std::string("\"") + key + "\":\"";
-        const size_t at = text.find(marker);
-        if (at == std::string::npos) return "";
-        const size_t start = at + marker.size();
-        return text.substr(start, text.find('"', start) - start);
-    }
-};
+using insfe::Json;
+using insfe::geomean;
+using insfe::sleep_ms;
 
 struct Options {
     bool single = true;
@@ -65,47 +48,9 @@ void usage() {
         ins_engine_version(), ins_platform(), INS_SCORE_VERSION);
 }
 
-double geomean(const std::vector<double>& v) {
-    if (v.empty()) return 0.0;
-    double sum = 0.0;
-    for (double x : v) {
-        if (!(x > 0.0)) return 0.0;
-        sum += std::log(x);
-    }
-    return std::exp(sum / static_cast<double>(v.size()));
-}
-
-void sleep_ms(int ms) {
-    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
-}
-
-// Same rule as the app: profile every core, pick the highest geometric mean of
-// the three frozen classifier kernels. Where pinning is unsupported (Apple),
-// return -1 and let QoS place the thread on a performance core.
 int pick_single_core_cpu(bool quiet) {
-    if (!ins_affinity_supported()) return -1;
-    if (!quiet) std::fprintf(stderr, "Profiling cores...\n");
-    Json prof(ins_profile_all_possible_cores(60, 160, 3, 2500));
-    int best = -1;
-    double bestIndex = 0.0;
-    size_t pos = 0;
-    while ((pos = prof.text.find("{\"id\":", pos)) != std::string::npos) {
-        const int id = std::atoi(prof.text.c_str() + pos + 6);
-        const size_t end = prof.text.find('}', pos);
-        const std::string item = prof.text.substr(pos, end - pos);
-        Json one(nullptr);
-        one.text = item;
-        if (item.find("\"ok\":true") != std::string::npos) {
-            const double index = geomean({one.num("throughputCompiler"), one.num("throughputAes"),
-                                          one.num("throughputSgemm")});
-            if (index > bestIndex) {
-                bestIndex = index;
-                best = id;
-            }
-        }
-        pos = end;
-    }
-    return best >= 0 ? best : 0;
+    if (!quiet && ins_affinity_supported()) std::fprintf(stderr, "Profiling cores...\n");
+    return insfe::pick_single_core_cpu();
 }
 
 void print_row(int id, double throughput, double score, const std::string& note) {
@@ -113,113 +58,80 @@ void print_row(int id, double throughput, double score, const std::string& note)
                 ins_workload_unit(id), score, note.empty() ? "" : "  ", note.c_str());
 }
 
+struct ConsoleSink : insfe::CpuRunSink {
+    bool quiet = false;
+    std::string rawDoc;
+    const char* lastPhase = "";
+    void status(const std::string& text) override {
+        if (!quiet) std::fprintf(stderr, "\r\033[K%s", text.c_str());
+    }
+    void progress(double) override {}
+    void row(const char* phase, int w, double t, double s, bool, const std::string& note) override {
+        if (!quiet) std::fprintf(stderr, "\r\033[K");
+        if (std::strcmp(phase, lastPhase) != 0) {
+            std::printf("%s\n", phase);
+            lastPhase = phase;
+        }
+        print_row(w, t, s, note);
+        std::fflush(stdout);
+    }
+    void score(const char* phase, double value) override { std::printf("  %s score: %.0f\n\n", phase, value); }
+    void raw_append(const char* what, const std::string& json) {
+        rawDoc += std::string(",\"") + what + "\":" + json;
+    }
+    void raw(const char* what, const std::string& json) override {
+        static int multiIndex = 0;
+        if (std::strcmp(what, "multi") == 0) raw_append(("multi" + std::to_string(multiIndex++)).c_str(), json);
+        else raw_append(what, json);
+    }
+    bool cancelled() override { return false; }
+};
+
 int run_suite(const Options& o) {
-    std::string raw = "{\"engine\":\"" + std::string(ins_engine_version()) + "\",\"platform\":\"" +
-                      ins_platform() + "\",\"scoreVersion\":\"" INS_SCORE_VERSION "\"";
-    Json cpuInfo(ins_get_cpu_info());
-    raw += ",\"cpuInfo\":" + cpuInfo.text;
     std::printf("Insomniac %s · %s · score generation %s\n", ins_engine_version(), ins_platform(), INS_SCORE_VERSION);
     std::printf("Placement: %s\n\n", ins_affinity_supported() ? "hard affinity" : "scheduler QoS (no affinity API)");
+    insfe::CpuRunOptions ro;
+    ro.multi = o.multi;
+    ro.single = o.single;
+    ro.cpu = o.cpu;
+    ro.cooldownMs = o.cooldownMs;
+    ro.warmupMs = o.warmupMs;
+    ro.durationMs = o.durationMs;
+    ConsoleSink sink;
+    sink.quiet = o.quiet;
+    const insfe::CpuRunResult r = insfe::run_cpu_benchmark(ro, sink);
 
-    double multiScore = 0.0, singleScore = 0.0;
-    bool allValid = true;
-
-    if (o.multi) {
-        std::printf("Multi-core\n");
-        std::vector<double> scores;
-        raw += ",\"multi\":[";
-        for (int w = 0; w < INS_WORKLOAD_COUNT; ++w) {
-            if (w) sleep_ms(o.cooldownMs);
-            Json r(ins_run_workload(w, 0, o.warmupMs, o.durationMs, -1));
-            if (r.str("error") == "cpu_went_offline_during_run") {
-                sleep_ms(1000);
-                r = Json(ins_run_workload(w, 0, o.warmupMs, o.durationMs, -1));
-            }
-            raw += (w ? "," : "") + r.text;
-            const bool ok = r.flag("ok");
-            const double t = r.num("throughput", 0.0);
-            const double s = ok ? ins_score(w, t) : 0.0;
-            if (!ok) allValid = false;
-            scores.push_back(s);
-            std::string note;
-            if (!ok) note = "INVALID " + r.str("error");
-            else if (r.flag("degraded")) note = "(some CPUs offline)";
-            print_row(w, t, s, note);
-            std::fflush(stdout);
-        }
-        raw += "]";
-        multiScore = geomean(scores);
-        std::printf("  Multi-core score: %.0f\n\n", multiScore);
-    }
-
-    if (o.single) {
-        if (o.multi) sleep_ms(o.cooldownMs);
-        const int cpu = o.cpu >= -1 ? o.cpu : pick_single_core_cpu(o.quiet);
-        if (cpu >= 0) std::printf("Single-core (CPU %d)\n", cpu);
-        else std::printf("Single-core (scheduler-placed, user-interactive QoS)\n");
-        ins_begin_single_core_suite();
-        Json r(ins_run_single_core_suite(cpu, o.warmupMs, o.durationMs, o.cooldownMs));
-        raw += ",\"single\":" + r.text;
-        std::vector<double> scores;
-        size_t pos = 0;
-        for (int w = 0; w < INS_WORKLOAD_COUNT; ++w) {
-            pos = r.text.find("{\"workloadId\":" + std::to_string(w) + ",", pos);
-            if (pos == std::string::npos) break;
-            const size_t end = r.text.find('}', pos);
-            Json lane(nullptr);
-            lane.text = r.text.substr(pos, end - pos);
-            const bool ok = lane.flag("ok");
-            const double t = lane.num("throughput", 0.0);
-            const double s = ok ? ins_score(w, t) : 0.0;
-            if (!ok) allValid = false;
-            scores.push_back(s);
-            print_row(w, t, s, ok ? "" : "INVALID " + lane.str("error"));
-        }
-        if (scores.size() != INS_WORKLOAD_COUNT) {
-            allValid = false;
-            std::printf("  single-core suite failed: %s\n", r.str("error").c_str());
-        }
-        singleScore = geomean(scores);
-        std::printf("  Single-core score: %.0f\n\n", singleScore);
-    }
-
-    raw += ",\"multiScore\":" + std::to_string(multiScore) + ",\"singleScore\":" + std::to_string(singleScore) +
-           ",\"valid\":" + (allValid ? "true" : "false") + "}";
-    if (o.single) std::printf("Single-core %.0f", singleScore);
+    if (o.single) std::printf("Single-core %.0f", r.singleScore);
     if (o.single && o.multi) std::printf("   ·   ");
-    if (o.multi) std::printf("Multi-core %.0f", multiScore);
-    std::printf("   (Nokia 8 / Snapdragon 835 multi-core = 800)%s\n", allValid ? "" : "  [RESULT INVALID]");
+    if (o.multi) std::printf("Multi-core %.0f", r.multiScore);
+    std::printf("   (Nokia 8 / Snapdragon 835 multi-core = 800)%s\n", r.valid ? "" : "  [RESULT INVALID]");
 
     if (o.jsonPath) {
+        const std::string doc = "{\"engine\":\"" + std::string(ins_engine_version()) + "\",\"platform\":\"" +
+            ins_platform() + "\",\"scoreVersion\":\"" INS_SCORE_VERSION "\",\"cpuInfo\":" +
+            Json(ins_get_cpu_info()).text + sink.rawDoc + ",\"multiScore\":" + std::to_string(r.multiScore) +
+            ",\"singleScore\":" + std::to_string(r.singleScore) + ",\"valid\":" + (r.valid ? "true" : "false") + "}";
         if (FILE* f = std::fopen(o.jsonPath, "wb")) {
-            std::fwrite(raw.data(), 1, raw.size(), f);
+            std::fwrite(doc.data(), 1, doc.size(), f);
             std::fclose(f);
         } else {
             std::fprintf(stderr, "cannot write %s\n", o.jsonPath);
             return 1;
         }
     }
-    return allValid ? 0 : 3;
+    return r.valid ? 0 : 3;
 }
 
 int run_memory() {
-    Json info(ins_get_memory_info());
-    std::printf("%s\n", info.text.c_str());
-    const long long arr = static_cast<long long>(info.num("recommendedArrayBytes", 33554432.0));
-    const long long sizes[] = {16384, 65536, 262144, 1048576, 4194304};
-    const char* names[] = {"COPY", "SCALE", "ADD", "TRIAD"};
-    Json cpus(ins_get_cpu_info());
-    int threads = 0;
-    for (size_t p = 0; (p = cpus.text.find("{\"id\":", p)) != std::string::npos; ++p) ++threads;
-    for (long long bytes : sizes) {
-        Json r(ins_run_memory_workload(3, threads, 800, -1, bytes));
-        std::printf("Cache sweep TRIAD %8lld B/array  %10.2f GB/s\n", bytes, r.num("throughputBytesPerSec", 0.0) / 1e9);
-        sleep_ms(1000);
-    }
-    for (int k = 0; k < 4; ++k) {
-        Json r(ins_run_memory_workload(k, threads, 1500, -1, arr));
-        std::printf("STREAM %-5s %lld B/array  %10.2f GB/s\n", names[k], arr, r.num("throughputBytesPerSec", 0.0) / 1e9);
-        sleep_ms(1000);
+    std::printf("%s\n", Json(ins_get_memory_info()).text.c_str());
+    const int threads = insfe::cpu_count();
+    bool first = true;
+    for (const auto& plan : insfe::memory_plans(true, true)) {
+        if (!first) sleep_ms(insfe::kMemoryRestMs);
+        first = false;
+        Json r(ins_run_memory_workload(plan.kernel, threads, plan.durationMs, -1, plan.arrayBytes));
+        std::printf("%-6s %-5s %9lld B/array  %10.2f GB/s\n", plan.category, plan.kernelName, plan.arrayBytes,
+                    r.num("throughputBytesPerSec", 0.0) / 1e9);
     }
     return 0;
 }

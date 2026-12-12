@@ -1,0 +1,29 @@
+#include <winver.h>
+#include "ins_version.h"
+#ifndef RT_MANIFEST
+#define RT_MANIFEST 24
+#endif
+1 RT_MANIFEST "insomniac.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 0,9,1,0
+PRODUCTVERSION 0,9,1,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Nightshot"
+      VALUE "FileDescription", "Insomniac CPU benchmark"
+      VALUE "ProductName", "Insomniac"
+      VALUE "ProductVersion", INS_VERSION_STRING
+      VALUE "OriginalFilename", "Insomniac.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

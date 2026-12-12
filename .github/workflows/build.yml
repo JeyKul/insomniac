@@ -61,24 +61,42 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A ${{ matrix.arch }} -T ClangCL -DINS_BUILD_TESTS=OFF -DINS_ENGINE_VERSION="${{ env.VERSION }}"
       - name: Build
         run: cmake --build build --config Release
-      - name: Check the exe has no non-system DLL dependencies
+      - name: Check exes use only Windows 7 system DLLs and APIs
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
-          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -like '*Hostx64\x64*' | Select-Object -First 1
-          $deps = & $dumpbin.FullName /dependents build\cli\Release\insomniac.exe | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
-          $deps
-          $bad = $deps | Where-Object { $_ -notmatch '^(KERNEL32|ADVAPI32|USER32|ntdll|api-ms-win-core-.*)\.dll$' }
-          if ($bad) { throw "Unexpected DLL dependencies: $bad" }
+          $dumpbin = (Get-ChildItem "$vs\VC\Tools\MSVC" -Recurse -Filter dumpbin.exe | Where-Object FullName -like '*Hostx64\x64*' | Select-Object -First 1).FullName
+          # Exports that do not exist on Windows 7; these must be loaded at runtime instead.
+          $win8plus = 'GetSystemTimePreciseAsFileTime|SetThreadInformation|GetThreadInformation|WaitOnAddress|WakeByAddress|CreateFile2|GetCurrentThreadStackLimits|SetThreadDescription|GetThreadDescription|VirtualAlloc2|MapViewOfFile3|GetSystemCpuSetInformation|SetThreadSelectedCpuSets|GetDpiForWindow|SetProcessDpiAwarenessContext|SetThreadDpiAwarenessContext'
+          foreach ($exe in 'build\cli\Release\insomniac-cli.exe', 'build\gui\windows\Release\Insomniac.exe') {
+            Write-Host "== $exe"
+            $deps = & $dumpbin /dependents $exe | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+            $deps
+            $bad = $deps | Where-Object { $_ -notmatch '^(KERNEL32|USER32|GDI32|COMCTL32|comdlg32|SHELL32|ADVAPI32)\.dll$' }
+            if ($bad) { throw "Unexpected DLL dependencies in ${exe}: $bad" }
+            $imports = & $dumpbin /imports $exe | Out-String
+            $hits = [regex]::Matches($imports, "\b($win8plus)\b") | ForEach-Object { $_.Value } | Sort-Object -Unique
+            if ($hits) { throw "Windows 8+ imports in ${exe}: $hits" }
+            & $dumpbin /headers $exe | Select-String 'subsystem version'
+          }
       - name: Smoke test
         if: matrix.arch == 'x64'
-        run: build\cli\Release\insomniac.exe workload 2 --cpu 0
+        shell: cmd
+        run: |
+          build\cli\Release\insomniac-cli.exe workload 2 --cpu 0 || exit /b 1
+          build\gui\windows\Release\Insomniac.exe --worker memory 1 0 0 > worker.txt
+          type worker.txt
+          findstr /b /c:"DONE	1" worker.txt || exit /b 1
+          build\gui\windows\Release\Insomniac.exe --worker crashtest > crash.txt
+          if %ERRORLEVEL%==0 exit /b 1
+          type crash.txt
+          findstr /c:"Crashed during" crash.txt || exit /b 1
       - name: Package
         shell: pwsh
         run: |
           $name = "insomniac-windows-${{ matrix.arch }}".ToLower()
           New-Item -ItemType Directory -Force dist\$name | Out-Null
-          Copy-Item build\cli\Release\insomniac.exe, README.md dist\$name\
+          Copy-Item build\gui\windows\Release\Insomniac.exe, build\cli\Release\insomniac-cli.exe, README.md dist\$name\
           Compress-Archive -Path dist\$name -DestinationPath "$name.zip"
       - uses: actions/upload-artifact@v4
         with:
