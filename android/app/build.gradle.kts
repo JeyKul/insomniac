@@ -81,6 +81,12 @@ android {
         }
     }
 
+    lint {
+        // targetSdk 28 is deliberate: newer targets tighten the app sandbox
+        // (SELinux/procfs/sysfs access) that CPU topology discovery relies on.
+        disable += "ExpiredTargetSdkVersion"
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17

@@ -107,15 +107,21 @@ int plat_current_cpu(const std::vector<LogicalCpu>& cpus) {
 }
 
 // Foreground-equivalent scheduling: opt out of EcoQoS so Windows does not park
-// benchmark threads on efficiency cores or clock them down.
+// benchmark threads on efficiency cores or clock them down. SetThreadInformation
+// is Windows 8+, so resolve it at runtime to keep the exe loadable on Windows 7.
 void plat_prepare_benchmark_thread() {
-#if defined(THREAD_POWER_THROTTLING_CURRENT_VERSION)
-    THREAD_POWER_THROTTLING_STATE state{};
-    state.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
-    state.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
-    state.StateMask = 0;
-    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &state, sizeof(state));
-#endif
+    struct PowerThrottlingState {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    };
+    using SetThreadInformationFn = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+    static const auto setThreadInformation = reinterpret_cast<SetThreadInformationFn>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetThreadInformation")));
+    if (!setThreadInformation) return;
+    constexpr int kThreadPowerThrottling = 3;          // THREAD_INFORMATION_CLASS
+    PowerThrottlingState state{1, 0x1, 0};             // version 1, EXECUTION_SPEED, off
+    setThreadInformation(GetCurrentThread(), kThreadPowerThrottling, &state, sizeof(state));
 }
 
 uint64_t plat_total_ram() {
