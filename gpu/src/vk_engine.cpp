@@ -2133,15 +2133,16 @@ std::string run_scene(int deviceIndex, int width, int height, int warmupMs, int 
 #include "synthetic_tests.inc"
 
 // Reference throughputs: a stock Galaxy S24 Ultra (Snapdragon 8 Gen 3 for
-// Galaxy, Adreno 750) scores 1000 on every test. Each was measured on its own
-// from a cool start (GPU < 45 C, clocks uncapped), suite settings, 2026-12-13.
+// Galaxy, Adreno 750) scores 1000 on every test. Mean of three full suite
+// runs, each from a cool start; throttling during the suite is part of the
+// result, as on every other device. 2026-12-13.
 const double kGpuReference[kTestCount] = {
-    895e6,    // geometry: triangles/s
-    74.4e9,   // texture & fill: texels/s
-    224e6,    // shader math: pixels/s
-    31.9e9,   // compute: interactions/s
-    132e9,    // bandwidth: bytes/s
-    147.0,    // Sakura scene: frames/s at 1920x1080
+    894.6e6,  // geometry: triangles/s
+    73.37e9,  // texture & fill: texels/s
+    189.5e6,  // shader math: pixels/s
+    21.11e9,  // compute: interactions/s
+    128.6e9,  // bandwidth: bytes/s
+    95.76,    // Sakura scene: frames/s at 1920x1080
 };
 
 char* dup(const std::string& s) {
