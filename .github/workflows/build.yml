@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang ninja-build cmake openjdk-17-jdk-headless python3
+        run: sudo apt-get update && sudo apt-get install -y clang ninja-build cmake openjdk-17-jdk-headless python3 libxcb1-dev
       - name: Configure
         run: cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DINS_ENGINE_VERSION="$VERSION"
         env:
