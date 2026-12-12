@@ -3,6 +3,9 @@
 // the single-core suite on the strongest core, scored against the Nokia 8.
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
+#ifdef INS_HAVE_GPU
+#include "insomniac/insomniac_gpu.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -18,6 +21,15 @@ namespace {
 using insfe::Json;
 using insfe::geomean;
 using insfe::sleep_ms;
+
+struct GpuOptions {
+    int device = -1;
+    bool onscreen = false;
+    int width = 1920;
+    int height = 1080;
+    int durationMs = 15000;
+    const char* dump = nullptr;
+};
 
 struct Options {
     bool single = true;
@@ -38,13 +50,21 @@ void usage() {
         "  run (default)        multi-core then single-core suite, scored\n"
         "  info                 CPU and memory inventory (JSON)\n"
         "  memory               cache sweep + STREAM bandwidth\n"
-        "  workload <id>        one workload, raw JSON (use --cpu for single-core)\n\n"
+        "  workload <id>        one workload, raw JSON (use --cpu for single-core)\n"
+        "  gpu                  Sakura GPU scene (Vulkan); see gpu options below\n"
+        "  gpu-info             list Vulkan devices (JSON)\n\n"
         "options:\n"
         "  --single-only | --multi-only\n"
         "  --cpu <id>           single-core CPU (default: strongest profiled core)\n"
         "  --cooldown <s>       rest between subtests, 0-10 (default 4, same as app)\n"
         "  --json <file>        write all raw results to a file\n"
-        "  -q, --quiet\n",
+        "  -q, --quiet\n\n"
+        "gpu options:\n"
+        "  --device <n>         GPU index from gpu-info (default: discrete GPU first)\n"
+        "  --onscreen           present to a window (not comparable; default offscreen)\n"
+        "  --res <WxH>          render resolution (default 1920x1080, used for scores)\n"
+        "  --gpu-duration <s>   measurement time (default 15)\n"
+        "  --dump <file.ppm>    save frame 300 as an image\n",
         ins_engine_version(), ins_platform(), INS_SCORE_VERSION);
 }
 
@@ -141,6 +161,7 @@ int run_memory() {
 int main(int argc, char** argv) {
     Options o;
     std::string command = "run";
+    GpuOptions g;
     int workload = -1;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -157,7 +178,13 @@ int main(int argc, char** argv) {
         else if (a == "--json") o.jsonPath = next();
         else if (a == "-q" || a == "--quiet") o.quiet = true;
         else if (a == "--quick") { o.warmupMs = 200; o.cooldownMs = 0; }  // smoke testing only
-        else if (a == "run" || a == "info" || a == "memory") command = a;
+        else if (a == "--device") g.device = std::atoi(next());
+        else if (a == "--onscreen") g.onscreen = true;
+        else if (a == "--offscreen") g.onscreen = false;
+        else if (a == "--res") { if (std::sscanf(next(), "%dx%d", &g.width, &g.height) != 2) { usage(); return 2; } }
+        else if (a == "--gpu-duration") g.durationMs = std::atoi(next()) * 1000;
+        else if (a == "--dump") g.dump = next();
+        else if (a == "run" || a == "info" || a == "memory" || a == "gpu" || a == "gpu-info") command = a;
         else if (a == "workload") { command = a; workload = std::atoi(next()); }
         else { usage(); return 2; }
     }
@@ -168,6 +195,37 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (command == "memory") return run_memory();
+#ifdef INS_HAVE_GPU
+    if (command == "gpu-info") {
+        Json r(ins_gpu_get_info());
+        std::printf("%s\n", r.text.c_str());
+        return r.flag("ok") ? 0 : 3;
+    }
+    if (command == "gpu") {
+        std::printf("Sakura GPU scene · Vulkan · %dx%d · %s\n", g.width, g.height,
+                    g.onscreen ? "onscreen (not comparable)" : "offscreen");
+        Json r(ins_gpu_run_scene(g.device, g.width, g.height, 3000, g.durationMs, g.onscreen ? 1 : 0, nullptr, g.dump));
+        const bool closedEarly = r.str("error") == "window_closed" && r.num("frames", 0) > 0;
+        if (!r.flag("ok") && !closedEarly) {
+            std::printf("failed: %s\n%s\n", r.str("error").c_str(), r.text.c_str());
+            return 3;
+        }
+        if (closedEarly) std::printf("window closed early; partial result\n");
+        const size_t dev = r.text.find("\"device\":");
+        Json device = Json::of(dev == std::string::npos ? std::string() : r.text.substr(dev));
+        std::printf("GPU: %s (%s)\n", device.str("name").c_str(), device.str("driverName").c_str());
+        std::printf("%.1f fps · %.2f ms/frame · %.0f frames in %.1f s\n", r.num("fps"), r.num("frameTimeMs"),
+                    r.num("frames"), r.num("seconds"));
+        if (g.onscreen) std::printf("present mode: %s\n", r.str("presentMode").c_str());
+        if (!o.quiet) std::printf("%s\n", r.text.c_str());
+        return 0;
+    }
+#else
+    if (command == "gpu" || command == "gpu-info") {
+        std::printf("this build has no GPU benchmark\n");
+        return 2;
+    }
+#endif
     if (command == "workload") {
         Json r(ins_run_workload(workload, 0, o.warmupMs, o.durationMs, o.cpu >= 0 ? o.cpu : -1));
         std::printf("%s\n", r.text.c_str());

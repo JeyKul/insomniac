@@ -74,7 +74,7 @@ class MainActivity : ComponentActivity() {
     private var memoryCpuIds: List<Int> = emptyList()
     private var developerCpuIds: List<Int> = emptyList()
 
-    private enum class HomeSection { CPU, MEMORY }
+    private enum class HomeSection { CPU, GPU, MEMORY }
     private enum class MemoryRunKind { FULL, CACHE, STREAM }
 
     private data class Cpu(
@@ -211,6 +211,13 @@ class MainActivity : ComponentActivity() {
         val label: String
     )
 
+    private companion object {
+        const val GPU_WIDTH = 1920
+        const val GPU_HEIGHT = 1080
+        const val GPU_WARMUP_MS = 3000
+        const val GPU_DURATION_MS = 15000
+    }
+
     private val cpuWorkloads = listOf(
         CpuWorkload(0, "Video encoding · x264-inspired"),
         CpuWorkload(1, "Min-cost route planning · MCF-inspired"),
@@ -238,6 +245,7 @@ class MainActivity : ComponentActivity() {
         if (running) {
             cancelRequested = true
             BenchmarkNative.cancelSingleCoreSuite()
+            BenchmarkNative.cancelGpu()
             return
         }
         when (screenTitle) {
@@ -249,6 +257,7 @@ class MainActivity : ComponentActivity() {
             "Benchmark results" -> buildHome(HomeSection.CPU)
             "Optimized results" -> showDeveloperSettings()
             "Memory benchmark results" -> buildHome(HomeSection.MEMORY)
+            "GPU benchmark results" -> buildHome(HomeSection.GPU)
             else -> super.onBackPressed()
         }
     }
@@ -346,6 +355,7 @@ class MainActivity : ComponentActivity() {
         val cancel = if (cancellable) ({
             cancelRequested = true
             BenchmarkNative.cancelSingleCoreSuite()
+            BenchmarkNative.cancelGpu()
             val current = screenElements.firstOrNull() as? UiElement.Progress
             if (current != null) screenElements[0] = current.copy(detail = "Cancelling…")
         }) else null
@@ -754,19 +764,90 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun addNavigationTabs(selected: HomeSection) {
-        screenElements += UiElement.Tabs(if (selected == HomeSection.CPU) "CPU" else "MEMORY") { tab ->
-            buildHome(if (tab == "CPU") HomeSection.CPU else HomeSection.MEMORY)
-        }
+        screenElements += UiElement.Tabs(selected.name) { tab -> buildHome(HomeSection.valueOf(tab)) }
     }
 
     private fun buildHome(section: HomeSection = HomeSection.CPU) {
         homeSection = section
-        baseLayout(if (section == HomeSection.CPU) "CPU benchmark" else "Memory benchmark", withSettings = true)
+        val title = when (section) {
+            HomeSection.CPU -> "CPU benchmark"
+            HomeSection.GPU -> "GPU benchmark"
+            HomeSection.MEMORY -> "Memory benchmark"
+        }
+        baseLayout(title, withSettings = true)
         addNavigationTabs(section)
         when (section) {
             HomeSection.CPU -> buildCpuHome()
+            HomeSection.GPU -> buildGpuHome()
             HomeSection.MEMORY -> buildMemoryHome()
         }
+    }
+
+    private fun buildGpuHome() {
+        addText("Sakura · Vulkan scene", 20f)
+        addText("A cherry tree in spring: a meadow of grass, tens of thousands of blossoms, falling petals, shadows, a reflecting pond, sun shafts and bloom. Rendered offscreen at 1920×1080 so the display and vsync do not limit the result.", 13f)
+        val info = try { JSONObject(BenchmarkNative.getGpuInfo()) } catch (_: Exception) { JSONObject() }
+        val devices = info.optJSONArray("devices")
+        val device = devices?.optJSONObject(info.optInt("defaultDevice", 0))
+        if (!info.optBoolean("ok", false) || device == null) {
+            addText("Vulkan is not available on this device: ${info.optString("error", "no GPU found")}", 13f, warning = true)
+            return
+        }
+        addInfoLine("GPU", device.optString("name"))
+        // Mesa reports a short "Mesa x.y"; Qualcomm/ARM put whole build logs in driverInfo.
+        val driverInfo = device.optString("driverInfo")
+        addInfoLine("Driver", if (driverInfo.isNotBlank() && driverInfo.length <= 40) driverInfo else device.optString("driverName"))
+        addInfoLine("Vulkan", device.optString("apiVersion"))
+        addAction("Run GPU benchmark", primary = true) { startGpuBenchmark() }
+        addAction("Watch the scene") { startActivity(android.content.Intent(this, GpuSceneActivity::class.java)) }
+        addText("Watch mode shows the scene on screen with a live fps counter. It is limited by the display and is not scored.", 12f)
+    }
+
+    private fun startGpuBenchmark() {
+        if (running) return
+        running = true
+        cancelRequested = false
+        baseLayout("GPU benchmark")
+        addProgressElement("Sakura scene", "Loading textures and pipelines…", 0f, cancellable = true)
+        val poller = Thread {
+            while (running) {
+                val progress = BenchmarkNative.getGpuProgress() / 1000f
+                runOnUiThread {
+                    if (running && screenElements.firstOrNull() is UiElement.Progress && !cancelRequested)
+                        addProgressElement("Sakura scene", if (progress < 0.17f) "Warming up" else "Measuring", progress, cancellable = true)
+                }
+                try { Thread.sleep(200) } catch (_: InterruptedException) { break }
+            }
+        }
+        poller.start()
+        executor.execute {
+            val raw = try {
+                BenchmarkNative.runGpuScene(GPU_WIDTH, GPU_HEIGHT, GPU_WARMUP_MS, GPU_DURATION_MS, null)
+            } catch (e: Throwable) {
+                "{\"ok\":false,\"error\":\"${e.message}\"}"
+            }
+            running = false
+            poller.interrupt()
+            runOnUiThread { showGpuResult(JSONObject(raw)) }
+        }
+    }
+
+    private fun showGpuResult(r: JSONObject) {
+        baseLayout("GPU benchmark results")
+        if (!r.optBoolean("ok", false)) {
+            addText(if (r.optString("error") == "cancelled") "Benchmark cancelled" else "GPU benchmark failed: ${r.optString("error")}", 16f, warning = true)
+            addAction("Back", primary = true) { buildHome(HomeSection.GPU) }
+            return
+        }
+        val fps = r.optDouble("fps", 0.0)
+        addText(String.format(Locale.ROOT, "%.1f fps", fps), 28f)
+        addText(String.format(Locale.ROOT, "%.2f ms per frame · %d frames in %.1f s", r.optDouble("frameTimeMs"), r.optInt("frames"), r.optDouble("seconds")), 13f)
+        val device = r.optJSONObject("device")
+        addInfoLine("GPU", device?.optString("name") ?: "")
+        addInfoLine("Resolution", "${r.optInt("width")}×${r.optInt("height")} offscreen")
+        addInfoLine("Score version", r.optString("scoreVersion"))
+        addAction("Run again", primary = true) { startGpuBenchmark() }
+        addAction("Back") { buildHome(HomeSection.GPU) }
     }
 
     private fun buildCpuHome() {

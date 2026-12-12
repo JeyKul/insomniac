@@ -2,6 +2,10 @@
 // lives in the shared engine (core/); this file only marshals strings.
 #include <jni.h>
 #include "insomniac/insomniac.h"
+#ifdef __ANDROID__
+#include <android/native_window_jni.h>
+#include "insomniac/insomniac_gpu.h"
+#endif
 
 namespace {
 jstring take(JNIEnv* env, char* json) {
@@ -43,3 +47,18 @@ INS_JNI(jstring, runMemoryWorkload)(JNIEnv* env, jobject, jint kernel, jint thre
                                    jint targetCpu, jlong arrayBytes) {
     return take(env, ins_run_memory_workload(kernel, threads, durationMs, targetCpu, arrayBytes));
 }
+
+#ifdef __ANDROID__  // host tests compile this file without the GPU library
+INS_JNI(jstring, getGpuInfo)(JNIEnv* env, jobject) { return take(env, ins_gpu_get_info()); }
+INS_JNI(jint, getGpuProgress)(JNIEnv*, jobject) { return ins_gpu_get_progress(); }
+INS_JNI(void, cancelGpu)(JNIEnv*, jobject) { ins_gpu_cancel(); }
+
+// surface == null renders offscreen (scored); a Surface presents to it (Watch mode).
+INS_JNI(jstring, runGpuScene)(JNIEnv* env, jobject, jint width, jint height, jint warmupMs, jint durationMs,
+                             jobject surface) {
+    ANativeWindow* window = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
+    jstring result = take(env, ins_gpu_run_scene(-1, width, height, warmupMs, durationMs, window ? 1 : 0, window, nullptr));
+    if (window) ANativeWindow_release(window);
+    return result;
+}
+#endif

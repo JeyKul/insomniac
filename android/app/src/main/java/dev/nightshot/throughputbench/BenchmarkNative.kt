@@ -25,4 +25,11 @@ object BenchmarkNative {
         targetCpu: Int,
         arrayBytes: Long
     ): String
+
+    external fun getGpuInfo(): String
+    external fun getGpuProgress(): Int
+    external fun cancelGpu()
+
+    /** surface == null: offscreen, scored. A Surface: Watch mode, presents to it. */
+    external fun runGpuScene(width: Int, height: Int, warmupMs: Int, durationMs: Int, surface: android.view.Surface?): String
 }

@@ -1,0 +1,63 @@
+#version 450
+// Sun shafts: march from the camera to the visible surface, sampling the sun
+// shadow map; light scattered towards the viewer (Henyey-Greenstein phase)
+// accumulates where the canopy lets light through. Quarter resolution.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std140) uniform Scene {
+    mat4 viewProj;
+    mat4 invViewProj;
+    mat4 lightViewProj;
+    vec4 camPos;
+    vec4 sunDir;
+    vec4 sunColor;
+    vec4 misc;
+    vec4 screen;
+} U;
+layout(set = 0, binding = 1) uniform sampler2DShadow shadowMap;
+layout(set = 0, binding = 2) uniform sampler2D sceneDepth;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D outScatter;
+
+const int kSteps = 32;
+
+uint pcg(uint v) {
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float sunVisibility(vec3 p) {
+    vec4 lp = U.lightViewProj * vec4(p, 1.0);
+    vec3 s = lp.xyz / lp.w;
+    vec2 uv = s.xy * 0.5 + 0.5;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))) || s.z > 1.0) return 1.0;
+    return texture(shadowMap, vec3(uv, s.z - 0.002));
+}
+
+void main() {
+    ivec2 size = imageSize(outScatter);
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= size.x || xy.y >= size.y) return;
+    vec2 uv = (vec2(xy) + 0.5) / vec2(size);
+    float depth = textureLod(sceneDepth, uv, 0.0).r;
+    vec4 world = U.invViewProj * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec3 target = world.xyz / world.w;
+    vec3 origin = U.camPos.xyz;
+    vec3 ray = target - origin;
+    float dist = min(length(ray), 90.0);
+    vec3 dir = normalize(ray);
+    float stepLen = dist / float(kSteps);
+    // Per-pixel jitter seeded by pixel and frame: deterministic, hides banding.
+    float jitter = float(pcg(uint(xy.x) * 1973u + uint(xy.y) * 9277u + uint(U.misc.y) * 26699u)) / 4294967295.0;
+    float cosTheta = dot(dir, U.sunDir.xyz);
+    const float g = 0.55;
+    float phase = (1.0 - g * g) / (4.0 * 3.14159265 * pow(1.0 + g * g - 2.0 * g * cosTheta, 1.5));
+    float scatter = 0.0;
+    float transmittance = 1.0;
+    for (int i = 0; i < kSteps; ++i) {
+        vec3 p = origin + dir * (stepLen * (float(i) + jitter));
+        float density = 0.012 * exp(-max(p.y, 0.0) * 0.15);
+        scatter += sunVisibility(p) * density * stepLen * transmittance;
+        transmittance *= exp(-density * stepLen);
+    }
+    imageStore(outScatter, xy, vec4(U.sunColor.rgb * scatter * phase * 1.4, transmittance));
+}

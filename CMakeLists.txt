@@ -15,6 +15,11 @@ endif()
 
 add_subdirectory(core)
 
+option(INS_BUILD_GPU "Build the Vulkan GPU benchmark" ON)
+if(INS_BUILD_GPU AND NOT APPLE)
+    add_subdirectory(gpu)
+endif()
+
 option(INS_BUILD_CLI "Build the desktop command-line benchmark" ON)
 if(INS_BUILD_CLI AND NOT IOS AND NOT ANDROID)
     add_subdirectory(cli)

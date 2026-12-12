@@ -276,10 +276,10 @@ private fun UiElementView(element: UiElement) {
         is UiElement.Choice -> ChoiceControl(element)
         is UiElement.SliderSetting -> SliderControl(element)
         is UiElement.Tabs -> Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("CPU", "MEMORY").forEach { tab ->
+            listOf("CPU" to "CPU", "GPU" to "GPU", "MEMORY" to "Memory").forEach { (tab, label) ->
                 val selected = element.selected == tab
-                if (selected) Button(onClick = { element.onSelect(tab) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Text(if (tab == "CPU") "CPU benchmark" else "Memory") }
-                else OutlinedButton(onClick = { element.onSelect(tab) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Text(if (tab == "CPU") "CPU benchmark" else "Memory") }
+                if (selected) Button(onClick = { element.onSelect(tab) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Text(label) }
+                else OutlinedButton(onClick = { element.onSelect(tab) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) { Text(label) }
             }
         }
         is UiElement.HistoryEntry -> Card(

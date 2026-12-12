@@ -78,6 +78,10 @@ android {
         }
         debug {
             isMinifyEnabled = false
+            // -PinsDevSuffix installs next to a release build (different signing key).
+            if (project.hasProperty("insDevSuffix")) {
+                applicationIdSuffix = ".dev"
+            }
         }
     }
 

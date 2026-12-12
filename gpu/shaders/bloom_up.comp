@@ -1,0 +1,18 @@
+#version 450
+// Tent-filtered upsample of the smaller level, added into the current one.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1, rgba16f) uniform image2D dst;
+void main() {
+    ivec2 size = imageSize(dst);
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (xy.x >= size.x || xy.y >= size.y) return;
+    vec2 texel = 1.0 / vec2(textureSize(src, 0));
+    vec2 uv = (vec2(xy) + 0.5) / vec2(size);
+    vec3 sum = texture(src, uv).rgb * 4.0;
+    sum += (texture(src, uv + texel * vec2(-1, 0)).rgb + texture(src, uv + texel * vec2(1, 0)).rgb +
+            texture(src, uv + texel * vec2(0, -1)).rgb + texture(src, uv + texel * vec2(0, 1)).rgb) * 2.0;
+    sum += texture(src, uv + texel * vec2(-1, -1)).rgb + texture(src, uv + texel * vec2(1, -1)).rgb +
+           texture(src, uv + texel * vec2(-1, 1)).rgb + texture(src, uv + texel * vec2(1, 1)).rgb;
+    imageStore(dst, xy, vec4(imageLoad(dst, xy).rgb + sum / 16.0, 1.0));
+}
