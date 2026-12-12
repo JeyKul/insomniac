@@ -214,11 +214,11 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val GPU_WIDTH = 1920
         const val GPU_HEIGHT = 1080
-        const val GPU_WARMUP_MS = 3000
-        const val GPU_DURATION_MS = 15000
+        const val GPU_WARMUP_MS = 2000
+        const val GPU_DURATION_MS = 10000
         const val GPU_TEST_WARMUP_MS = 1000
-        const val GPU_TEST_DURATION_MS = 4000
-        const val GPU_REST_MS = 2000
+        const val GPU_TEST_DURATION_MS = 3000
+        const val GPU_REST_MS = 3000
     }
 
     private val cpuWorkloads = listOf(

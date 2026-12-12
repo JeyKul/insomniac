@@ -206,7 +206,8 @@ int main(int argc, char** argv) {
         return r.flag("ok") ? 0 : 3;
     }
     if (command == "gpu-test") {
-        Json r(ins_gpu_run_test(workload, g.device, 1000, g.durationMs == 15000 ? 4000 : g.durationMs));
+        Json r(ins_gpu_run_test(workload, g.device, workload == INS_GPU_TEST_COUNT - 1 ? 2000 : 1000,
+                                g.durationMs == 15000 ? 3000 : g.durationMs));
         std::printf("%s\n", r.text.c_str());
         return r.flag("ok") ? 0 : 3;
     }
@@ -214,7 +215,8 @@ int main(int argc, char** argv) {
         std::vector<double> scores;
         for (int t = 0; t < INS_GPU_TEST_COUNT; ++t) {
             const bool scene = t == INS_GPU_TEST_COUNT - 1;
-            Json r(ins_gpu_run_test(t, g.device, scene ? 3000 : 1000, scene ? 15000 : 4000));
+            if (t) sleep_ms(3000);  // same rests as the GUIs
+            Json r(ins_gpu_run_test(t, g.device, scene ? 2000 : 1000, scene ? 10000 : 3000));
             if (!o.quiet) std::fprintf(stderr, "%s\n", r.text.c_str());
             const double tp = r.num("throughput", 0.0);
             const double score = r.flag("ok") ? ins_gpu_score(t, tp) : 0.0;

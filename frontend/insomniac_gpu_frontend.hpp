@@ -13,18 +13,19 @@
 
 namespace insfe {
 
-// Scored run: 1920x1080 offscreen, 3 s warm-up, 15 s measured.
+// Scene in the suite: 1920x1080 offscreen, 2 s warm-up, 10 s measured.
 constexpr int kGpuWidth = 1920;
 constexpr int kGpuHeight = 1080;
-constexpr int kGpuWarmupMs = 3000;
-constexpr int kGpuDurationMs = 15000;
+constexpr int kGpuWarmupMs = 2000;
+constexpr int kGpuDurationMs = 10000;
 // Watch mode: one 20 s flight through the scene in a window (not scored).
 constexpr int kGpuWatchMs = 20000;
-// Suite: each synthetic subtest warms up 1 s and measures 4 s, the scene uses
-// the settings above; 2 s rest between subtests. About a minute in total.
+// Suite: each synthetic subtest warms up 1 s and measures 3 s, the scene uses
+// the settings above; 3 s rest between subtests. Short bursts with rests keep
+// phones near their everyday clocks instead of measuring their cooling.
 constexpr int kGpuTestWarmupMs = 1000;
-constexpr int kGpuTestDurationMs = 4000;
-constexpr int kGpuRestMs = 2000;
+constexpr int kGpuTestDurationMs = 3000;
+constexpr int kGpuRestMs = 3000;
 
 struct GpuDevice {
     int index;
