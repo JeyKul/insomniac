@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -65,7 +66,7 @@ void usage() {
         "  --cpu <id>           single-core CPU (default: strongest profiled core)\n"
         "  --cooldown <s>       rest between subtests, 0-10 (default 4, same as app)\n"
         "  --json <file>        write all raw results to a file\n"
-        "  --result <file>      write a result file for the Telegram bot (run, gpu-suite)\n"
+        "  --result <file>      write a result file for the Telegram bot (run, gpu-suite, memory)\n"
         "  -q, --quiet\n\n"
         "gpu options:\n"
         "  --api <vulkan|opengl|gl3> graphics API (default vulkan; opengl = GL 4.3 / GLES 3.1;\n"
@@ -160,15 +161,43 @@ int run_suite(const Options& o) {
     return r.valid ? 0 : 3;
 }
 
-int run_memory() {
+int run_memory(const char* resultPath) {
     std::printf("%s\n", Json(ins_get_memory_info()).text.c_str());
     const int threads = insfe::cpu_count();
+    insfe::ResultFile result;
+    result.kind = "memory";
+    result.frontend = "cli";
+    result.mode = "multi";
+    result.scoreVersion = "MEM-TB-6.3";
+    std::vector<std::pair<std::string, double>> stream;
+    double cachePeak = 0.0;
+    std::vector<std::pair<long long, double>> latency;
     const int latencyCpu = insfe::pick_single_core_cpu();
     const auto plans = insfe::memory_plans(true, true, true);
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto& plan = plans[i];
         if (i && insfe::memory_rest_between(plans[i - 1], plan)) sleep_ms(insfe::kMemoryRestMs);
         Json r = insfe::run_memory_plan(plan, threads, -1, latencyCpu);
+        const bool isLatency = std::string(plan.category) == "LATENCY";
+        const double value = isLatency ? r.num("latencyNs", 0.0) : r.num("throughputBytesPerSec", 0.0);
+        if (r.flag("ok") && value > 0.0) {
+            result.tests.push_back({isLatency ? "single" : "multi", static_cast<int>(result.tests.size()),
+                                    std::string(plan.category) + " " + plan.kernelName, isLatency ? "ns" : "bytes/s", value, 0.0, true,
+                                    ", \"category\": " + insfe::json_str(plan.category) + ", \"kernel\": " + insfe::json_str(plan.kernelName) +
+                                    ", \"arrayBytes\": " + std::to_string(plan.arrayBytes) + ", \"workingSetBytes\": " +
+                                    std::to_string(static_cast<long long>(r.num("totalWorkingSetBytes", 0.0))) + ", \"threads\": " +
+                                    std::to_string(isLatency ? 1 : threads) + ", \"perThreadArrays\": " +
+                                    (plan.perThreadArrays ? "true" : "false")});
+            if (std::string(plan.category) == "STREAM") {
+                std::string k = plan.kernelName;
+                for (size_t i = 1; i < k.size(); ++i) k[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(k[i])));
+                stream.push_back({"stream" + k, value});
+            } else if (std::string(plan.category) == "CACHE") {
+                cachePeak = std::max(cachePeak, value);
+            } else {
+                latency.push_back({plan.arrayBytes, value});
+            }
+        }
         if (!r.flag("ok"))
             std::printf("%-7s %-7s %10lld B  failed: %s\n", plan.category, plan.kernelName, plan.arrayBytes,
                         r.str("error").c_str());
@@ -178,6 +207,18 @@ int run_memory() {
         else
             std::printf("%-7s %-7s %10lld B/array  %10.2f GB/s\n", plan.category, plan.kernelName, plan.arrayBytes,
                         r.num("throughputBytesPerSec", 0.0) / 1e9);
+    }
+    if (resultPath) {
+        result.scores = stream;
+        if (cachePeak > 0.0) result.scores.push_back({"cachePeak", cachePeak});
+        if (!latency.empty()) {
+            std::sort(latency.begin(), latency.end());
+            result.scores.push_back({"latencySmallestNs", latency.front().second});
+            result.scores.push_back({"latencyLargestNs", latency.back().second});
+        }
+        result.settings = {{"threads", static_cast<double>(threads)}};
+        if (result.write(resultPath)) std::printf("Result file: %s\n", resultPath);
+        else std::fprintf(stderr, "cannot write %s\n", resultPath);
     }
     return 0;
 }
@@ -232,7 +273,7 @@ int main(int argc, char** argv) {
                     ins_platform(), ins_engine_version(), cpu.text.c_str(), mem.text.c_str());
         return 0;
     }
-    if (command == "memory") return run_memory();
+    if (command == "memory") return run_memory(o.resultPath);
     if (command == "proof") {
         std::printf("%s\n", Json(ins_result_proof(proofSeed.c_str())).text.c_str());
         return 0;

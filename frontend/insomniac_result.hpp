@@ -175,10 +175,12 @@ struct ResultTest {
     std::string name, unit;
     double throughput, score;
     bool valid;
+    std::string extra = "";  // memory: extra JSON members, starting with ", "
 };
 
 struct ResultFile {
-    std::string kind;          // cpu, gpu
+    std::string kind;          // cpu, gpu, memory
+    std::string mode = "standard";  // memory: multi / single
     std::string frontend;      // cli, gui
     std::string scoreVersion;
     std::string api;           // gpu only
@@ -192,6 +194,7 @@ struct ResultFile {
         std::ostringstream o;
         o << "{\n"
           << "    \"kind\": " << json_str(kind) << ",\n"
+          << "    \"mode\": " << json_str(mode) << ",\n"
           << "    \"runId\": " << json_str(random_uuid()) << ",\n"
           << "    \"createdAt\": " << json_str(utc_now_iso()) << ",\n"
           << "    \"app\": {\n"
@@ -220,7 +223,7 @@ struct ResultFile {
             const ResultTest& t = tests[i];
             o << "      {\"phase\": " << json_str(t.phase) << ", \"id\": " << t.id << ", \"name\": " << json_str(t.name)
               << ", \"unit\": " << json_str(t.unit) << ", \"throughput\": " << json_num(t.throughput)
-              << ", \"score\": " << json_num(t.score) << ", \"valid\": " << (t.valid ? "true" : "false") << "}"
+              << ", \"score\": " << json_num(t.score) << ", \"valid\": " << (t.valid ? "true" : "false") << t.extra << "}"
               << (i + 1 < tests.size() ? "," : "") << "\n";
         }
         o << "    ],\n    \"settings\": {";

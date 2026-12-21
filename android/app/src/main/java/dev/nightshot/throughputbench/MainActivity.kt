@@ -1100,7 +1100,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun cpuResultFile(results: List<CpuResult>): ResultFile.Result? {
+    private fun cpuResultFile(results: List<CpuResult>, optimized: Boolean = false): ResultFile.Result? {
         if (results.any { it.scoreVersion != Baseline.VERSION }) return null  // older scale: not comparable
         val multi = results.filter { it.mode == "MULTI" }
         val single = results.filter { it.mode == "SINGLE" }
@@ -1122,7 +1122,50 @@ class MainActivity : ComponentActivity() {
                     valid = r.valid
                 )
             },
-            settings = listOf("cooldownSeconds" to cooldownSeconds.toDouble())
+            settings = if (optimized) listOf("restDelaySeconds" to scoreBuilderDelaySeconds.toDouble())
+                       else listOf("cooldownSeconds" to cooldownSeconds.toDouble()),
+            mode = if (optimized) "optimized" else "standard"
+        )
+    }
+
+    // Memory results: every measurement of the run, plus summary values the
+    // bot recomputes from them (STREAM kernels, cache peak, latency ends).
+    private fun memoryResultFile(results: List<MemoryResult>): ResultFile.Result? {
+        val valid = results.filter { it.valid }
+        if (valid.isEmpty()) return null
+        val mode = if (valid.any { it.mode == "MULTI" && it.category != "LATENCY" }) "multi" else "single"
+        val scores = mutableListOf<Pair<String, Double>>()
+        valid.filter { it.category == "STREAM" }.forEach { scores += "stream${it.kernel.lowercase().replaceFirstChar { c -> c.uppercase() }}" to it.throughputBytesPerSec }
+        valid.filter { it.category == "CACHE" }.maxOfOrNull { it.throughputBytesPerSec }?.let { scores += "cachePeak" to it }
+        val latency = valid.filter { it.category == "LATENCY" && (it.latencyNs ?: 0.0) > 0.0 }.sortedBy { it.arrayBytes }
+        if (latency.isNotEmpty()) {
+            scores += "latencySmallestNs" to latency.first().latencyNs!!
+            scores += "latencyLargestNs" to latency.last().latencyNs!!
+        }
+        return ResultFile.Result(
+            kind = "memory",
+            scoreVersion = "MEM-TB-6.3",
+            api = null,
+            scores = scores,
+            tests = valid.mapIndexed { i, r ->
+                val latencyRow = r.category == "LATENCY"
+                ResultFile.Test(
+                    phase = if (latencyRow || r.mode == "SINGLE") "single" else "multi",
+                    id = i,
+                    name = "${r.category} ${r.kernel}",
+                    unit = if (latencyRow) "ns" else "bytes/s",
+                    throughput = if (latencyRow) r.latencyNs ?: 0.0 else r.throughputBytesPerSec,
+                    score = 0.0,
+                    valid = true,
+                    extra = listOf(
+                        "category" to r.category, "kernel" to r.kernel, "arrayBytes" to r.arrayBytes,
+                        "workingSetBytes" to r.totalWorkingSetBytes, "threads" to r.threadsUsed,
+                        "perThreadArrays" to r.perThreadArrays
+                    )
+                )
+            },
+            settings = listOf("threads" to (valid.maxOfOrNull { it.threadsUsed } ?: 1).toDouble()),
+            mode = mode
         )
     }
 
@@ -2422,10 +2465,12 @@ class MainActivity : ComponentActivity() {
                 initialTab = initialTab
             ) { tab -> showCpuResults(results, initialTab = tab) }
         }
-        if (!isDeveloperOverride && !isScoreBuilder) {
-            cpuResultFile(results)?.let { file -> addAction("Share result file", primary = true) { shareResult(file) } }
+        if (!isDeveloperOverride) {
+            cpuResultFile(results, optimized = isScoreBuilder)?.let { file ->
+                addAction(if (isScoreBuilder) "Share optimized result file" else "Share result file", primary = true) { shareResult(file) }
+            }
         }
-        addAction(if (isDeveloperOverride || isScoreBuilder) "Developer settings" else "CPU benchmark", primary = isDeveloperOverride || isScoreBuilder) {
+        addAction(if (isDeveloperOverride || isScoreBuilder) "Developer settings" else "CPU benchmark", primary = isDeveloperOverride) {
             if (isDeveloperOverride || isScoreBuilder) showDeveloperSettings() else buildHome(HomeSection.CPU)
         }
         if (isScoreBuilder) {
@@ -2758,6 +2803,7 @@ class MainActivity : ComponentActivity() {
             11f,
             null
         )
+        memoryResultFile(results)?.let { file -> addAction("Share result file", primary = true) { shareResult(file) } }
         addAction("MEMORY HOME") { buildHome(HomeSection.MEMORY) }
         addAction("BENCHMARK HISTORY") { showHistory() }
     }

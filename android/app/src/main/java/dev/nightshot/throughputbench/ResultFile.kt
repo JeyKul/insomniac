@@ -37,17 +37,21 @@ object ResultFile {
         val unit: String,
         val throughput: Double,
         val score: Double,
-        val valid: Boolean
+        val valid: Boolean,
+        // Extra fields of memory measurements (category, kernel, sizes, latency).
+        val extra: List<Pair<String, Any>> = emptyList()
     )
 
     data class Result(
-        val kind: String,   // cpu, gpu
+        val kind: String,   // cpu, gpu, memory
         val scoreVersion: String,
         val api: String?,   // gpu only: vulkan, opengl
         val scores: List<Pair<String, Double>>,
         val tests: List<Test>,
         val settings: List<Pair<String, Double>>,
-        val gpuName: String = ""
+        val gpuName: String = "",
+        // "optimized": Score Builder (best of many runs per workload), listed separately.
+        val mode: String = "standard"
     )
 
     private const val KEY_ALIAS = "insomniac-result"
@@ -151,6 +155,19 @@ object ResultFile {
 
     private fun num(v: Double): String = if (v.isFinite()) String.format(Locale.ROOT, "%.6f", v) else "0"
 
+    // Samsung: "SM-S928BZVHEUX" = model SM-S928B + colour ZV + region. Used by the
+    // results site to show the official product image in the device's colour.
+    private fun samsungColorCode(): String {
+        if (!Build.MANUFACTURER.equals("samsung", ignoreCase = true)) return ""
+        val code = try {
+            Class.forName("android.os.SystemProperties").getMethod("get", String::class.java)
+                .invoke(null, "ril.product_code") as? String ?: ""
+        } catch (_: Exception) { "" }
+        if (!code.startsWith(Build.MODEL) || code.length < Build.MODEL.length + 2) return ""
+        val color = code.substring(Build.MODEL.length, Build.MODEL.length + 2)
+        return if (color.all { it in 'A'..'Z' }) color else ""
+    }
+
     private fun payloadText(r: Result): String {
         val created = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("UTC") }
             .format(Date())
@@ -159,6 +176,7 @@ object ResultFile {
         return buildString {
             append("{\n")
             append("    \"kind\": ").append(str(r.kind)).append(",\n")
+            append("    \"mode\": ").append(str(r.mode)).append(",\n")
             append("    \"runId\": ").append(str(UUID.randomUUID().toString())).append(",\n")
             append("    \"createdAt\": ").append(str(created)).append(",\n")
             append("    \"app\": {\n")
@@ -172,6 +190,7 @@ object ResultFile {
             append("    \"device\": {\n")
             append("      \"manufacturer\": ").append(str(Build.MANUFACTURER)).append(",\n")
             append("      \"model\": ").append(str(Build.MODEL)).append(",\n")
+            append("      \"color\": ").append(str(samsungColorCode())).append(",\n")
             append("      \"soc\": ").append(str(soc)).append(",\n")
             append("      \"cpu\": ").append(str(Build.HARDWARE)).append(",\n")
             append("      \"cores\": ").append(Runtime.getRuntime().availableProcessors()).append(",\n")
@@ -187,7 +206,17 @@ object ResultFile {
                 append("      {\"phase\": ").append(str(t.phase)).append(", \"id\": ").append(t.id)
                 append(", \"name\": ").append(str(t.name)).append(", \"unit\": ").append(str(t.unit))
                 append(", \"throughput\": ").append(num(t.throughput)).append(", \"score\": ").append(num(t.score))
-                append(", \"valid\": ").append(t.valid).append('}')
+                append(", \"valid\": ").append(t.valid)
+                for ((key, value) in t.extra) {
+                    append(", ").append(str(key)).append(": ")
+                    when (value) {
+                        is String -> append(str(value))
+                        is Double -> append(num(value))
+                        is Float -> append(num(value.toDouble()))
+                        else -> append(value.toString())  // Int, Long, Boolean
+                    }
+                }
+                append('}')
                 append(if (i < r.tests.size - 1) ",\n" else "\n")
             }
             append("    ],\n    \"settings\": {")
