@@ -22,7 +22,7 @@ android {
 
     defaultConfig {
         applicationId = "dev.nightshot.throughputbench"
-        minSdk = 24
+        minSdk = 21
         targetSdk = 28
         versionCode = insVersionCode
         versionName = insVersionName
