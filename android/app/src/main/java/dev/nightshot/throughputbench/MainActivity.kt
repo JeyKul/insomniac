@@ -1068,8 +1068,7 @@ class MainActivity : ComponentActivity() {
             notice = if (failed > 0) "$failed test(s) failed and the GPU score is incomplete." else null
         )
         addText("1000 = Galaxy S24 Ultra on every test · score version $scoreVersion", 12f)
-        if (total != null) addAction("Share result file", primary = true) {
-            shareResult(ResultFile.Result(
+        if (total != null) addResultActions(ResultFile.Result(
                 kind = "gpu",
                 scoreVersion = scoreVersion,
                 api = when (api) { BenchmarkNative.GPU_API_OPENGL -> "opengl"; BenchmarkNative.GPU_API_GL3 -> "opengl3"; else -> "vulkan" },
@@ -1080,7 +1079,6 @@ class MainActivity : ComponentActivity() {
                 settings = emptyList(),
                 gpuName = device
             ))
-        }
         addAction("Run again") { startGpuBenchmark() }
         addAction("Back") { buildHome(HomeSection.GPU) }
     }
@@ -1088,15 +1086,43 @@ class MainActivity : ComponentActivity() {
     private fun gpuGeomean(scores: List<Double>): Double? =
         if (scores.isNotEmpty() && scores.all { it > 0.0 }) kotlin.math.exp(scores.sumOf { kotlin.math.ln(it) } / scores.size) else null
 
+    // "Send to Telegram" + "Share" for a result file.
+    private fun addResultActions(result: ResultFile.Result, shareLabel: String = "Share result file") {
+        addAction("Send to Telegram", primary = true) { sendResultToTelegram(result) }
+        addAction(shareLabel) { shareResult(result) }
+    }
+
+    // The first time, open the bot chat so it can be started; afterwards the
+    // file goes straight to Telegram, where the bot heads the chat list.
+    private fun sendResultToTelegram(result: ResultFile.Result) {
+        val apps = ResultFile.telegramApps(this)
+        val prefs = getSharedPreferences("app_settings", MODE_PRIVATE)
+        if (apps.isEmpty()) {
+            Toast.makeText(this, "Telegram is not installed. Opening the bot page; use Share to send the file.", Toast.LENGTH_LONG).show()
+            ResultFile.openBot(this)
+            return
+        }
+        if (!prefs.getBoolean("telegram_bot_opened", false)) {
+            prefs.edit().putBoolean("telegram_bot_opened", true).apply()
+            Toast.makeText(this, "Tap Start in the bot chat, then come back and tap Send to Telegram again.", Toast.LENGTH_LONG).show()
+            ResultFile.openBot(this)
+            return
+        }
+        shareResult(result) { file ->
+            Toast.makeText(this, "Pick \"Insomniac results\" (@${ResultFile.BOT_USERNAME})", Toast.LENGTH_LONG).show()
+            ResultFile.sendToTelegram(this, file, apps)
+        }
+    }
+
     // Build the result file off the UI thread (engine proof + key attestation), then open the share sheet.
-    private fun shareResult(result: ResultFile.Result) {
+    private fun shareResult(result: ResultFile.Result, deliver: ((java.io.File) -> Unit)? = null) {
         Toast.makeText(this, "Preparing the result file…", Toast.LENGTH_SHORT).show()
         executor.execute {
             val file = try { ResultFile.write(this, result) } catch (e: Exception) {
                 runOnUiThread { Toast.makeText(this, "Could not write the result file: ${e.message}", Toast.LENGTH_LONG).show() }
                 return@execute
             }
-            runOnUiThread { ResultFile.share(this, file) }
+            runOnUiThread { if (deliver != null) deliver(file) else ResultFile.share(this, file) }
         }
     }
 
@@ -2467,7 +2493,7 @@ class MainActivity : ComponentActivity() {
         }
         if (!isDeveloperOverride) {
             cpuResultFile(results, optimized = isScoreBuilder)?.let { file ->
-                addAction(if (isScoreBuilder) "Share optimized result file" else "Share result file", primary = true) { shareResult(file) }
+                addResultActions(file, if (isScoreBuilder) "Share optimized result file" else "Share result file")
             }
         }
         addAction(if (isDeveloperOverride || isScoreBuilder) "Developer settings" else "CPU benchmark", primary = isDeveloperOverride) {
@@ -2803,7 +2829,7 @@ class MainActivity : ComponentActivity() {
             11f,
             null
         )
-        memoryResultFile(results)?.let { file -> addAction("Share result file", primary = true) { shareResult(file) } }
+        memoryResultFile(results)?.let { file -> addResultActions(file) }
         addAction("MEMORY HOME") { buildHome(HomeSection.MEMORY) }
         addAction("BENCHMARK HISTORY") { showHistory() }
     }

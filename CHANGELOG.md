@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- "Send to Telegram" on CPU, GPU, memory and Score Builder results: hands the result file to Telegram (only Telegram apps, forks included). The first tap opens the @ins0_mniacbot chat so it can be started; Telegram cannot preselect a chat, so you pick the bot from the list. "Share result file" stays for everything else.
+
 ## 0.9.7-alpha.4 — memory and Score Builder results
 
 - Memory results: "Share result file" on the memory results screen. The file holds every measurement of the run (cache sweep, STREAM kernels, latency points); the bot checks it and the results site lists it on the Memory board (ranked by STREAM TRIAD, full charts on the result page). The CLI writes the same file with `insomniac memory --result <file>`.

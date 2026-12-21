@@ -1,7 +1,9 @@
 package dev.nightshot.throughputbench
 
 import android.content.Context
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -95,6 +97,44 @@ object ResultFile {
             .putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         context.startActivity(Intent.createChooser(send, "Send result to the Insomniac bot"))
+    }
+
+    // ---- Telegram: the Insomniac results bot
+
+    const val BOT_USERNAME = "ins0_mniacbot"
+
+    /** Installed Telegram apps (official, X, forks): everything that opens tg:// links. */
+    fun telegramApps(context: Context): List<String> =
+        context.packageManager.queryIntentActivities(Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=$BOT_USERNAME")), 0)
+            .map { it.activityInfo.packageName }.distinct()
+
+    /** Opens the bot chat in Telegram, or t.me in the browser without Telegram. */
+    fun openBot(context: Context) {
+        val app = Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?domain=$BOT_USERNAME&start=app"))
+        try {
+            context.startActivity(app)
+        } catch (_: ActivityNotFoundException) {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/$BOT_USERNAME?start=app")))
+        }
+    }
+
+    /**
+     * Hands the file to Telegram only (Telegram's chat picker opens; the bot is
+     * at the top once its chat was started). Telegram cannot preselect a chat.
+     */
+    fun sendToTelegram(context: Context, file: File, apps: List<String>) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.results", file)
+        val intents = apps.map { pkg ->
+            Intent(Intent.ACTION_SEND).setType("application/json").setPackage(pkg)
+                .putExtra(Intent.EXTRA_STREAM, uri)
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        if (intents.size == 1) {
+            context.startActivity(intents[0])
+        } else {
+            context.startActivity(Intent.createChooser(intents[0], "Send to the Insomniac bot")
+                .putExtra(Intent.EXTRA_INITIAL_INTENTS, intents.drop(1).toTypedArray()))
+        }
     }
 
     @androidx.annotation.RequiresApi(24)
