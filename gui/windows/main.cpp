@@ -277,24 +277,28 @@ int run_worker(int argc, wchar_t** argv) {
         const int run = arg(3);
         const bool oneCpu = arg(4) == 1;
         const int cpu = oneCpu ? arg(5) : -1;
-        const auto plans = insfe::memory_plans(run != 2, run != 1);
+        const auto plans = insfe::memory_plans(run != 2, run != 1, run == 0);
         const int threads = oneCpu ? 1 : insfe::cpu_count();
+        const int latencyCpu = run != 0 ? -1 : (oneCpu ? cpu : insfe::pick_single_core_cpu());
         log_line("run: memory benchmark, plans " + std::to_string(plans.size()) + ", cpu " + std::to_string(cpu));
         bool valid = true;
         for (size_t i = 0; i < plans.size(); ++i) {
             const auto& p = plans[i];
-            if (i) insfe::sleep_ms(insfe::kMemoryRestMs);
+            if (i && insfe::memory_rest_between(plans[i - 1], p)) insfe::sleep_ms(insfe::kMemoryRestMs);
+            const bool latency = std::string(p.category) == "LATENCY";
             const std::string label = std::string(p.category) + " " + p.kernelName + " · " +
-                                      fmt("%.0f KiB", static_cast<double>(p.arrayBytes) / 1024.0) + " per array";
+                                      fmt("%.0f KiB", static_cast<double>(p.arrayBytes) / 1024.0) +
+                                      (latency ? "" : " per array");
             g_step = "memory " + label;
             emit("STATUS\tMemory · " + label);
             emit("PROGRESS\t" + std::to_string(static_cast<int>(1000 * i / plans.size())));
-            insfe::Json r(ins_run_memory_workload(p.kernel, threads, p.durationMs, cpu, p.arrayBytes));
+            insfe::Json r = insfe::run_memory_plan(p, threads, cpu, latencyCpu);
             log_line("raw memory: " + r.text);
             const bool ok = r.flag("ok");
             if (!ok) valid = false;
-            const double gbs = r.num("throughputBytesPerSec", 0.0) / 1e9;
-            emit(std::string("ROW\tMemory\t") + label + "\t" + fmt("%.2f GB/s", gbs) + "\t-\t" +
+            const std::string value = latency ? fmt("%.2f ns", r.num("latencyNs", 0.0))
+                                              : fmt("%.2f GB/s", r.num("throughputBytesPerSec", 0.0) / 1e9);
+            emit(std::string("ROW\tMemory\t") + label + "\t" + value + "\t-\t" +
                  (ok ? "" : "invalid: " + r.str("error")));
         }
         emit(std::string("DONE\t") + (valid ? "1" : "0"));

@@ -125,13 +125,21 @@ int run_suite(const Options& o) {
 int run_memory() {
     std::printf("%s\n", Json(ins_get_memory_info()).text.c_str());
     const int threads = insfe::cpu_count();
-    bool first = true;
-    for (const auto& plan : insfe::memory_plans(true, true)) {
-        if (!first) sleep_ms(insfe::kMemoryRestMs);
-        first = false;
-        Json r(ins_run_memory_workload(plan.kernel, threads, plan.durationMs, -1, plan.arrayBytes));
-        std::printf("%-6s %-5s %9lld B/array  %10.2f GB/s\n", plan.category, plan.kernelName, plan.arrayBytes,
-                    r.num("throughputBytesPerSec", 0.0) / 1e9);
+    const int latencyCpu = insfe::pick_single_core_cpu();
+    const auto plans = insfe::memory_plans(true, true, true);
+    for (size_t i = 0; i < plans.size(); ++i) {
+        const auto& plan = plans[i];
+        if (i && insfe::memory_rest_between(plans[i - 1], plan)) sleep_ms(insfe::kMemoryRestMs);
+        Json r = insfe::run_memory_plan(plan, threads, -1, latencyCpu);
+        if (!r.flag("ok"))
+            std::printf("%-7s %-7s %10lld B  failed: %s\n", plan.category, plan.kernelName, plan.arrayBytes,
+                        r.str("error").c_str());
+        else if (std::string(plan.category) == "LATENCY")
+            std::printf("%-7s %-7s %10lld B  %10.2f ns\n", plan.category, plan.kernelName, plan.arrayBytes,
+                        r.num("latencyNs", 0.0));
+        else
+            std::printf("%-7s %-7s %10lld B/array  %10.2f GB/s\n", plan.category, plan.kernelName, plan.arrayBytes,
+                        r.num("throughputBytesPerSec", 0.0) / 1e9);
     }
     return 0;
 }

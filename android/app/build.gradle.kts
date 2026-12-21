@@ -1,8 +1,8 @@
 import java.time.Instant
 
 // Release builds pass -PinsVersionName=<tag> -PinsVersionCode=<n> (see .github/workflows).
-val insVersionName = (project.findProperty("insVersionName") as String?) ?: "0.9.0"
-val insVersionCode = (project.findProperty("insVersionCode") as String?)?.toInt() ?: 19
+val insVersionName = (project.findProperty("insVersionName") as String?) ?: "0.9.7"
+val insVersionCode = (project.findProperty("insVersionCode") as String?)?.toInt() ?: 24
 
 plugins {
     id("com.android.application")

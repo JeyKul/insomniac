@@ -27,8 +27,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+// Resolves to the vendored zlib 1.3.1 (third_party/zlib, built with Z_PREFIX
+// so it can never bind to the system libz).
 #include <zlib.h>
+#include "aes_accel.h"
 
+#if defined(__linux__)
+#include <sys/auxv.h>  // HWCAP: AES instruction detection
+#endif
 #if defined(__linux__) && !defined(INS_FORCE_PORTABLE_RUNNER)
 #define INS_RUNNER_LINUX 1
 #include <dirent.h>
@@ -36,6 +42,21 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+#endif
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
 #endif
 
 #if defined(__APPLE__)
@@ -49,7 +70,10 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr int kCpuSuiteWorkloadCount = INS_WORKLOAD_COUNT;
+// Process-wide sink that receives each worker's thread-local checksum once at
+// the end of a run, so the optimizer can never discard measured work.
 std::atomic<uint64_t> g_sink{0};
+inline void publish_sink(uint64_t value) { g_sink.fetch_xor(value, std::memory_order_relaxed); }
 std::atomic<bool> g_cancelSingleCoreSuite{false};
 // Suite progress is expressed in permille-workload units: 0..10000 for ten lanes.
 std::atomic<int> g_singleCoreSuiteProgressPermille{0};
@@ -74,21 +98,25 @@ struct WorkloadInfo {
     const char* name;
     const char* unit;
     double reference;
+    int section;
 };
 
-// Reference throughputs: Nokia 8 (Snapdragon 835) three-run multi-core aggregate.
+// TB-9.5 references: Nokia 8 (Snapdragon 835) Multi-Core throughput measured
+// with 0.9.3b (hardware AES, bundled zlib). Must match Baseline.kt.
 constexpr WorkloadInfo kWorkloads[INS_WORKLOAD_COUNT] = {
-    {"Video encoding · x264-inspired", "pixels/s", 2.26e8},
-    {"Min-cost route planning · MCF-inspired", "solves/s", 15731.0},
-    {"AES-256 CTR · software", "bytes/s", 1.67e8},
-    {"Ray tracing · POV-Ray-inspired", "pixels/s", 3.4e7},
-    {"Molecular dynamics · NAMD-inspired", "pair interactions/s", 4.35e8},
-    {"FP32 lattice fluid simulation · LBM-inspired", "FP32 lattice-cell updates/s", 2.08e7},
-    {"Tensor-field evolution · BSSN-inspired", "field-cell updates/s", 6.304e7},
-    {"Finite-element tomography solver · Parest-inspired", "finite-element DOF iterations/s", 4.555e7},
-    {"Discrete-event network simulation · OMNeT++-inspired", "network events/s", 1.335e7},
-    {"High-compression data pipeline · XZ-class", "input bytes/s (DEFLATE round-trip)", 1.4255e8},
+    {"Video encoding · x264-inspired", "pixels/s", 227977500.0, INS_SECTION_INTEGER},
+    {"Min-cost route planning · MCF-inspired", "solves/s", 17796.0, INS_SECTION_INTEGER},
+    {"AES-256 CTR · hardware AES where available", "bytes/s", 10572978750.0, INS_SECTION_CRYPTO},
+    {"Ray tracing · POV-Ray-inspired", "pixels/s", 34170000.0, INS_SECTION_FLOAT},
+    {"Molecular dynamics · NAMD-inspired", "pair interactions/s", 447506250.0, INS_SECTION_FLOAT},
+    {"FP32 lattice fluid simulation · LBM-inspired", "FP32 lattice-cell updates/s", 21294000.0, INS_SECTION_FLOAT},
+    {"Tensor-field evolution · BSSN-inspired", "field-cell updates/s", 61306400.0, INS_SECTION_FLOAT},
+    {"Finite-element tomography solver · Parest-inspired", "finite-element DOF iterations/s", 45436125.0, INS_SECTION_FLOAT},
+    {"Discrete-event network simulation · OMNeT++-inspired", "network events/s", 22678312.0, INS_SECTION_INTEGER},
+    {"High-compression data pipeline · XZ-class", "input bytes/s (DEFLATE round-trip)", 147895625.0, INS_SECTION_INTEGER},
 };
+
+constexpr double kSectionWeights[INS_SECTION_COUNT] = {0.48, 0.48, 0.04};
 } // namespace
 
 extern "C" {
@@ -129,6 +157,25 @@ double ins_score(int w, double throughput) {
     return throughput / reference * INS_REFERENCE_POINTS;
 }
 
+int ins_workload_section(int w) { return w >= 0 && w < INS_WORKLOAD_COUNT ? kWorkloads[w].section : -1; }
+double ins_section_weight(int section) {
+    return section >= 0 && section < INS_SECTION_COUNT ? kSectionWeights[section] : 0.0;
+}
+
+double ins_aggregate_score(const double* scores) {
+    if (!scores) return 0.0;
+    double logSum[INS_SECTION_COUNT] = {0.0, 0.0, 0.0};
+    int count[INS_SECTION_COUNT] = {0, 0, 0};
+    for (int w = 0; w < INS_WORKLOAD_COUNT; ++w) {
+        if (!(scores[w] > 0.0) || !std::isfinite(scores[w])) return 0.0;
+        logSum[kWorkloads[w].section] += std::log(scores[w]);
+        ++count[kWorkloads[w].section];
+    }
+    double total = 0.0;
+    for (int s = 0; s < INS_SECTION_COUNT; ++s) total += kSectionWeights[s] * logSum[s] / count[s];
+    return std::exp(total);
+}
+
 char* ins_get_cpu_info(void) { return dup_json(impl_getCpuInfo()); }
 char* ins_get_memory_info(void) { return dup_json(impl_getMemoryInfo()); }
 
@@ -157,8 +204,12 @@ char* ins_profile_all_possible_cores(int warmupMs, int sampleMs, int repetitions
     return dup_json(impl_profileAllPossibleCores(warmupMs, sampleMs, repetitions, activationMs));
 }
 
-char* ins_run_memory_workload(int kernel, int threads, int durationMs, int targetCpu, long long arrayBytes) {
-    return dup_json(impl_runMemoryWorkload(kernel, threads, durationMs, targetCpu, arrayBytes));
+char* ins_run_memory_workload(int kernel, int threads, int durationMs, int targetCpu, long long arrayBytes,
+                              int perThreadArrays) {
+    return dup_json(impl_runMemoryWorkload(kernel, threads, durationMs, targetCpu, arrayBytes, perThreadArrays != 0));
+}
+char* ins_run_latency_point(int targetCpu, long long bytes) {
+    return dup_json(impl_runLatencyPoint(targetCpu, bytes));
 }
 
 void ins_free(char* json) { std::free(json); }

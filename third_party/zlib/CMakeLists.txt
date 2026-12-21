@@ -6,6 +6,9 @@ add_library(ins_zlib STATIC
     adler32.c compress.c crc32.c deflate.c infback.c inffast.c inflate.c
     inftrees.c trees.c uncompr.c zutil.c)
 target_include_directories(ins_zlib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# Z_PREFIX renames every zlib symbol to z_*, so the engine can never bind to
+# a system libz by accident (Android ships its own, vendor-modified one).
+target_compile_definitions(ins_zlib PUBLIC Z_PREFIX)
 set_target_properties(ins_zlib PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 if(MSVC)
     target_compile_definitions(ins_zlib PRIVATE _CRT_SECURE_NO_DEPRECATE _CRT_NONSTDC_NO_DEPRECATE)

@@ -11,6 +11,7 @@ import android.opengl.EGLSurface
 import android.opengl.GLES20
 import android.os.Build
 import android.os.Bundle
+import android.os.Looper
 import android.os.SystemClock
 import android.view.WindowManager
 import android.widget.Toast
@@ -54,14 +55,30 @@ class MainActivity : ComponentActivity() {
     private var scoreBuilderStartWallMs = 0L
     private var scoreBuilderStartElapsedMs = 0L
     private val scoreBuilderBest = linkedMapOf<Pair<String, Int>, CpuResult>()
+    // 0.9.7 leaderboard: selected results tab and where Compare returns to.
+    private var resultsTab = 0
+    private var compareReturn: (() -> Unit)? = null
 
-    // Any benchmark run keeps the screen awake (a sleeping phone throttles and
-    // parks cores mid-run) and dims this window to cut heat and power.
+    // Any benchmark run (and the startup prebench) keeps the screen on: when
+    // the display turns off Android moves the app from the top-app cpuset to
+    // a background cpuset, which rewrites every thread's affinity and used to
+    // void the run. The window is also dimmed meanwhile to cut heat and power.
+    // Both are undone as soon as nothing is running.
     @Volatile private var running = false
         set(value) {
             field = value
-            runOnUiThread { applyBenchmarkWakeState(value) }
+            refreshKeepScreenOn()
         }
+    @Volatile private var startupCalibrating = false
+        set(value) {
+            field = value
+            refreshKeepScreenOn()
+        }
+    // Single-core target chosen from the startup prebench, while every CPU was
+    // activated and measured. It is not re-picked from whichever cores happen
+    // to be online later, so hotplug cannot move the test to a LITTLE core.
+    @Volatile private var singleCoreTargetCpu: Int? = null
+    @Volatile private var prebenchSnapshot: List<Cpu> = emptyList()
     private var brightnessBeforeRun: Float? = null
     @Volatile private var cancelRequested = false
     @Volatile private var startupGeneration = 0
@@ -75,7 +92,7 @@ class MainActivity : ComponentActivity() {
     private var developerCpuIds: List<Int> = emptyList()
 
     private enum class HomeSection { CPU, MEMORY }
-    private enum class MemoryRunKind { FULL, CACHE, STREAM }
+    private enum class MemoryRunKind { FULL, CACHE, STREAM, LATENCY }
 
     private data class Cpu(
         val id: Int,
@@ -145,6 +162,9 @@ class MainActivity : ComponentActivity() {
         val coreTier: String = "UNKNOWN",
         val corePerformanceIndex: Double? = null,
         val storedScore: Double? = null,
+        // Baseline the stored score belongs to. Fresh results carry the
+        // current baseline; records from older versions keep their own tag.
+        val scoreVersion: String = Baseline.VERSION,
         val pinAttempts: Int = 0,
         val pinErrno: Int = 0,
         val affinityMaskAfterPin: Int = -1,
@@ -152,13 +172,27 @@ class MainActivity : ComponentActivity() {
         val affinityMaskAtMeasureStart: Int = -1,
         val affinityMaskAtMeasureEnd: Int = -1,
         val nativeAffinityError: String = "",
-        // CPUs the kernel kept offline (hotplug) during a multi-core run.
-        val unavailableCpus: List<Int> = emptyList()
+        // 0.9.3b placement diagnostics. Records written by older versions
+        // default to tolerantPlacement = false and keep their original rules.
+        val tolerantPlacement: Boolean = false,
+        val coresExpected: Int = 0,
+        val placementEvents: Int = 0,
+        val repins: Int = 0,
+        val discardedSlices: Int = 0,
+        val unavailableCpus: List<Int> = emptyList(),
+        val restrictedCpus: List<Int> = emptyList(),
+        val aesImplementation: String = ""
     ) {
         val isMulti: Boolean get() = mode == "MULTI"
+        val partial: Boolean get() = isMulti && coresExpected > threadsUsed
         val valid: Boolean
             get() = if (!affinityApplied) false
-            else if (expectedCpus.isNotEmpty()) {
+            else if (tolerantPlacement && isMulti) {
+                // The native runner re-pins any worker the kernel moves and
+                // counts all delivered work, so a momentary migration at the
+                // start/end sample no longer voids a multi-core result.
+                threadsUsed > 0 && (expectedCpus.isEmpty() || threadsUsed == expectedCpus.size)
+            } else if (expectedCpus.isNotEmpty()) {
                 val startMatches = executionCpus.toSet() == expectedCpus.toSet() &&
                     executionCpus.size == expectedCpus.size && executionCpus.all { it >= 0 }
                 val endMatches = executionCpusEnd.toSet() == expectedCpus.toSet() &&
@@ -185,10 +219,14 @@ class MainActivity : ComponentActivity() {
         val executionCpu: Int,
         val executionCpus: List<Int>,
         val executionCpusEnd: List<Int>,
-        val expectedCpus: List<Int>
+        val expectedCpus: List<Int>,
+        val latencyNs: Double? = null,
+        val perThreadArrays: Boolean = false
     ) {
         val valid: Boolean
             get() = if (!affinityApplied) false
+            else if (category == "LATENCY") latencyNs != null && latencyNs > 0.0 &&
+                cpuId != null && executionCpu == cpuId
             else if (expectedCpus.isNotEmpty()) {
                 val startMatches = executionCpus.toSet() == expectedCpus.toSet() &&
                     executionCpus.size == expectedCpus.size && executionCpus.distinct().size == expectedCpus.size &&
@@ -208,13 +246,14 @@ class MainActivity : ComponentActivity() {
         val kernelName: String,
         val arrayBytes: Long,
         val durationMs: Int,
-        val label: String
+        val label: String,
+        val perThreadArrays: Boolean = false
     )
 
     private val cpuWorkloads = listOf(
         CpuWorkload(0, "Video encoding · x264-inspired"),
         CpuWorkload(1, "Min-cost route planning · MCF-inspired"),
-        CpuWorkload(2, "AES-256 CTR · software"),
+        CpuWorkload(2, "AES-256 CTR · hardware AES where available"),
         CpuWorkload(3, "Ray tracing · POV-Ray-inspired"),
         CpuWorkload(4, "Molecular dynamics · NAMD-inspired"),
         CpuWorkload(5, "FP32 lattice fluid simulation · LBM-inspired"),
@@ -249,6 +288,7 @@ class MainActivity : ComponentActivity() {
             "Benchmark results" -> buildHome(HomeSection.CPU)
             "Optimized results" -> showDeveloperSettings()
             "Memory benchmark results" -> buildHome(HomeSection.MEMORY)
+            "Compare" -> compareReturn?.invoke() ?: buildHome(HomeSection.CPU)
             else -> super.onBackPressed()
         }
     }
@@ -275,6 +315,63 @@ class MainActivity : ComponentActivity() {
         }
         runStartupTopologyCalibration()
     }
+
+    private fun refreshKeepScreenOn() {
+        val apply = Runnable {
+            if (isFinishing || isDestroyed) return@Runnable
+            // Read the live state here so out-of-order posts cannot leave a
+            // stale value behind.
+            val attrs = window.attributes
+            if (running || startupCalibrating) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                if (brightnessBeforeRun == null) brightnessBeforeRun = attrs.screenBrightness
+                attrs.screenBrightness = 0.05f  // window-only override, no permission needed
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                brightnessBeforeRun?.let { attrs.screenBrightness = it }
+                brightnessBeforeRun = null
+            }
+            window.attributes = attrs
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) apply.run() else runOnUiThread(apply)
+    }
+
+    /**
+     * Classification as seen during the startup prebench: every CPU that the
+     * prebench pinned and measured was online and app-runnable at that moment,
+     * even if a hotplug governor has unplugged it again since.
+     */
+    private fun prebenchClassification(inventory: List<Cpu>): List<Cpu> {
+        val measured = synchronized(coreProfiles) { coreProfiles.keys.toSet() }
+        if (measured.isEmpty()) return emptyList()
+        return classifyCpus(inventory.map { cpu ->
+            if (cpu.id in measured) cpu.copy(online = true, onlineKnown = true, allowed = true) else cpu
+        })
+    }
+
+    /**
+     * Strongest measured core; among cores of the same tier within 5% of it
+     * (identical cores separated only by noise) the lowest CPU ID is used,
+     * so the target stays the same from run to run.
+     */
+    private fun pickSingleCoreTarget(snapshot: List<Cpu>): Int? {
+        val measured = snapshot.filter { (it.performanceIndex ?: 0.0) > 0.0 }
+        val best = measured.maxByOrNull { it.performanceIndex ?: 0.0 } ?: return null
+        val bestIndex = best.performanceIndex ?: return best.id
+        return measured
+            .filter { it.tier == best.tier && (it.performanceIndex ?: 0.0) >= bestIndex * 0.95 }
+            .minOfOrNull { it.id } ?: best.id
+    }
+
+    private fun updateSingleCoreTargetFromPrebench(inventory: List<Cpu>) {
+        val snapshot = prebenchClassification(inventory)
+        prebenchSnapshot = snapshot
+        singleCoreTargetCpu = pickSingleCoreTarget(snapshot)
+    }
+
+    /** Startup target if the prebench produced one, else the 0.9.0 rule. */
+    private fun automaticSingleCoreCpu(possibleIds: Set<Int>): Int? =
+        singleCoreTargetCpu?.takeIf { it in possibleIds } ?: strongestProfiledRunnableCpu()?.id
 
     private fun baseLayout(title: String, withSettings: Boolean = false) {
         screenTitle = title
@@ -662,11 +759,12 @@ class MainActivity : ComponentActivity() {
         val generation = ++startupGeneration
         val initial = try { readCpuInventory() } catch (_: Exception) { emptyList() }
         startupScreen("Preparing processor performance profile…", 0, initial.size)
+        startupCalibrating = true
         executor.execute {
             val beforePrebench = try { readCpuInventory() } catch (_: Exception) { emptyList() }
             updateStartupProgress(
                 "Preparing processor cores…", 0, beforePrebench.size,
-                "One worker per CPU in /sys/devices/system/cpu/possible · simultaneous load"
+                "One worker per CPU in /sys/devices/system/cpu/present · simultaneous load"
             )
             val summary = runSimultaneousCpuPrebench()
             val inventory = try { readCpuInventory() } catch (_: Exception) { beforePrebench }
@@ -677,7 +775,9 @@ class MainActivity : ComponentActivity() {
                     "${summary.workerCount} workers · ${summary.activationMs} ms activation · ${summary.cpuListSource} list"
             )
             val classified = classifyCpus(inventory)
+            updateSingleCoreTargetFromPrebench(inventory)
             runOnUiThread {
+                if (generation == startupGeneration) startupCalibrating = false
                 if (generation != startupGeneration || isFinishing || isDestroyed) return@runOnUiThread
                 cpus = classified
                 buildHome(HomeSection.CPU)
@@ -690,10 +790,11 @@ class MainActivity : ComponentActivity() {
         val generation = ++startupGeneration
         val inventory = try { readCpuInventory() } catch (_: Exception) { emptyList() }
         startupScreen("Refreshing device performance profile…", 0, inventory.size)
+        startupCalibrating = true
         executor.execute {
             updateStartupProgress(
                 "Preparing processor cores…", 0, inventory.size,
-                "One worker per CPU in /sys/devices/system/cpu/possible · simultaneous load"
+                "One worker per CPU in /sys/devices/system/cpu/present · simultaneous load"
             )
             val summary = runSimultaneousCpuPrebench()
             val fresh = try { readCpuInventory() } catch (_: Exception) { inventory }
@@ -704,7 +805,9 @@ class MainActivity : ComponentActivity() {
                     "${summary.workerCount} workers · ${summary.activationMs} ms activation · ${summary.cpuListSource} list"
             )
             val classified = classifyCpus(fresh)
+            updateSingleCoreTargetFromPrebench(fresh)
             runOnUiThread {
+                if (generation == startupGeneration) startupCalibrating = false
                 if (generation != startupGeneration || isFinishing || isDestroyed) return@runOnUiThread
                 cpus = classified
                 buildHome(homeSection)
@@ -774,25 +877,17 @@ class MainActivity : ComponentActivity() {
         addText("Ten real-world CPU workloads", 20f)
         addText("Measure single-core and multi-core performance with a consistent reference scale.", 13f)
         addChoice("Benchmark mode", listOf("Single Core + Multi Core", "Multi Core only"), cpuRunModeIndex) { cpuRunModeIndex = it }
+        val autoTarget = automaticSingleCoreCpu(cpus.filter { it.possible }.map { it.id }.toSet())
+        if (autoTarget != null) {
+            val tier = prebenchSnapshot.firstOrNull { it.id == autoTarget }?.tier
+                ?: cpus.firstOrNull { it.id == autoTarget }?.tier ?: "UNCLASSIFIED"
+            addText("Single-core target: CPU $autoTarget · $tier · chosen from the startup profile", 12f)
+        }
         addAction("Run CPU benchmark", primary = true) {
             if (cpuRunModeIndex == 1) startCpuBenchmark(includeMulti = true, includeSingle = false)
             else startCpuBenchmark(includeMulti = true, includeSingle = true)
         }
         addAction("Benchmark history") { showHistory() }
-    }
-
-    private fun applyBenchmarkWakeState(active: Boolean) {
-        val attrs = window.attributes
-        if (active) {
-            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            if (brightnessBeforeRun == null) brightnessBeforeRun = attrs.screenBrightness
-            attrs.screenBrightness = 0.05f  // window-only override, no permission needed
-        } else {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            brightnessBeforeRun?.let { attrs.screenBrightness = it }
-            brightnessBeforeRun = null
-        }
-        window.attributes = attrs
     }
 
     private fun readCpuInventory(): List<Cpu> {
@@ -1040,11 +1135,16 @@ class MainActivity : ComponentActivity() {
         val preferredIndex = memoryCpuIds.indexOf(preferredCpu)
         if (preferredIndex >= 0 && memoryCpuSelection !in memoryCpuIds.indices) memoryCpuSelection = preferredIndex
         addChoice("Single-core CPU", cpuOptions, memoryCpuSelection.coerceAtMost(cpuOptions.lastIndex)) { memoryCpuSelection = it }
-        addChoice("Memory test", listOf("Full memory suite", "Cache working-set sweep", "Large-array streaming"), memoryTestSelection) { memoryTestSelection = it }
+        addChoice(
+            "Memory test",
+            listOf("Full memory suite", "Cache working-set sweep", "Large-array streaming", "Latency sweep · pointer chase"),
+            memoryTestSelection
+        ) { memoryTestSelection = it }
         addAction("Run memory benchmark", primary = true) {
             val kind = when (memoryTestSelection) {
                 1 -> MemoryRunKind.CACHE
                 2 -> MemoryRunKind.STREAM
+                3 -> MemoryRunKind.LATENCY
                 else -> MemoryRunKind.FULL
             }
             startMemoryBenchmark(kind)
@@ -1107,8 +1207,10 @@ class MainActivity : ComponentActivity() {
         val initialSingleCpu = if (!includeSingle) null else if (overrideCpuId != null) {
             overrideCpuId.takeIf { it in possibleIds }
         } else {
-            strongestProfiledRunnableCpu()?.id
+            automaticSingleCoreCpu(possibleIds)
         }
+        val usedStartupTarget = overrideCpuId == null && singleCoreTargetCpu != null &&
+            initialSingleCpu == singleCoreTargetCpu
 
         if (includeSingle && initialSingleCpu == null) {
             val message = if (overrideCpuId != null) {
@@ -1157,19 +1259,12 @@ class MainActivity : ComponentActivity() {
                             completed,
                             taskCount
                         )
-                        var data = JSONObject(
+                        val data = JSONObject(
                             BenchmarkNative.runWorkload(
                                 workload.id, threadCount,
                                 2000, 2000, -1
                             )
                         )
-                        // A core hotplugged out mid-measurement invalidates the
-                        // sample; rerun once after a short rest.
-                        if (!cancelRequested && data.optString("error") == "cpu_went_offline_during_run" &&
-                            coolDownMillis(1000L, "A core went offline · retrying", completed, taskCount)
-                        ) {
-                            data = JSONObject(BenchmarkNative.runWorkload(workload.id, threadCount, 2000, 2000, -1))
-                        }
                         val targetArray = data.optJSONArray("targetCpus")
                         val benchmarkCpus = if (targetArray != null) {
                             (0 until targetArray.length()).mapNotNull { index ->
@@ -1193,7 +1288,9 @@ class MainActivity : ComponentActivity() {
                         // Cancellation is handled by the incomplete-run path.
                     }
 
-                    if (!cancelRequested && !isDeveloperOverride) {
+                    if (!cancelRequested && !isDeveloperOverride && !usedStartupTarget) {
+                        // Only without a startup target: fall back to the
+                        // 0.9.0 rule (strongest profiled core online now).
                         cpus = try { detectCpus() } catch (_: Exception) { emptyList() }
                         activeSingleCpu = strongestProfiledRunnableCpu()?.id
                         if (activeSingleCpu == null) {
@@ -1284,10 +1381,15 @@ class MainActivity : ComponentActivity() {
                         .mapNotNull { it.cpuId }.distinct()
                     val run = makeRunRecord("CPU", startWall, duration, recordedThreadCount, actualSingleTargets)
                     run.put("benchmarkType", if (isDeveloperOverride) "DEVELOPER_OVERRIDE" else "STANDARD")
-                    run.put("measurementEngine", if (isDeveloperOverride) "TB-9.0-OVERRIDE" else "TB-9.0")
+                    run.put("measurementEngine", if (isDeveloperOverride) "TB-9.3-OVERRIDE" else "TB-9.3")
                     run.put("cpuTopology", cpuTopologyJson(cpus))
                     run.put("singleCoreTarget", activeSingleCpu ?: JSONObject.NULL)
-                    run.put("singleCoreTargetMode", if (isDeveloperOverride) "MANUAL_OVERRIDE" else if (includeSingle) "AUTO_PREBENCH_MAX_RUNNABLE_AT_SINGLE_PHASE" else "NONE")
+                    run.put("singleCoreTargetMode", when {
+                        isDeveloperOverride -> "MANUAL_OVERRIDE"
+                        !includeSingle -> "NONE"
+                        usedStartupTarget -> "AUTO_STARTUP_PREBENCH"
+                        else -> "AUTO_PREBENCH_MAX_RUNNABLE_AT_SINGLE_PHASE"
+                    })
                     val array = JSONArray()
                     results.forEach { array.put(cpuResultToJson(it, isDeveloperOverride)) }
                     run.put("results", array)
@@ -1353,7 +1455,13 @@ class MainActivity : ComponentActivity() {
         val observed = (0 until cpuArray.length()).mapNotNull { cpuArray.optInt(it, -1).takeIf { id -> id >= 0 } }
         val endArray = data.optJSONArray("executionCpusEnd") ?: JSONArray()
         val observedEnd = (0 until endArray.length()).mapNotNull { endArray.optInt(it, -1).takeIf { id -> id >= 0 } }
-        val core = cpuId?.let { id -> cpus.firstOrNull { it.id == id } }
+        // A target that hotplug has unplugged since startup still carries its
+        // prebench tier instead of "OFFLINE".
+        val core = cpuId?.let { id ->
+            cpus.firstOrNull { it.id == id && it.performanceIndex != null }
+                ?: prebenchSnapshot.firstOrNull { it.id == id && it.performanceIndex != null }
+                ?: cpus.firstOrNull { it.id == id }
+        }
         return CpuResult(
             workloadId = workload.id,
             name = workload.name,
@@ -1375,8 +1483,20 @@ class MainActivity : ComponentActivity() {
             affinityMaskAtMeasureStart = data.optInt("affinityMaskCountAtMeasureStart", -1),
             affinityMaskAtMeasureEnd = data.optInt("affinityMaskCountAtMeasureEnd", -1),
             nativeAffinityError = data.optString("error", ""),
-            unavailableCpus = intList(data.optJSONArray("unavailableCpus"))
+            tolerantPlacement = data.optBoolean("tolerantPlacement", false),
+            coresExpected = data.optInt("coresExpected", 0),
+            placementEvents = data.optInt("placementEvents", 0),
+            repins = data.optInt("repins", 0),
+            discardedSlices = data.optInt("discardedSlices", 0),
+            unavailableCpus = jsonIntList(data.optJSONArray("unavailableCpus")),
+            restrictedCpus = jsonIntList(data.optJSONArray("restrictedCpus")),
+            aesImplementation = data.optString("aesImplementation", "")
         )
+    }
+
+    private fun jsonIntList(array: JSONArray?): List<Int> {
+        if (array == null) return emptyList()
+        return (0 until array.length()).mapNotNull { array.optInt(it, -1).takeIf { id -> id >= 0 } }
     }
 
     private fun cpuResultToJson(result: CpuResult, isDeveloperOverride: Boolean, isScoreBuilder: Boolean = false): JSONObject {
@@ -1402,19 +1522,21 @@ class MainActivity : ComponentActivity() {
             .put("affinityMaskCountAtMeasureStart", result.affinityMaskAtMeasureStart)
             .put("affinityMaskCountAtMeasureEnd", result.affinityMaskAtMeasureEnd)
             .put("nativeAffinityError", result.nativeAffinityError)
+            .put("tolerantPlacement", result.tolerantPlacement)
+            .put("coresExpected", result.coresExpected)
+            .put("placementEvents", result.placementEvents)
+            .put("repins", result.repins)
+            .put("discardedSlices", result.discardedSlices)
             .put("unavailableCpus", JSONArray(result.unavailableCpus))
+            .put("restrictedCpus", JSONArray(result.restrictedCpus))
+            .put("aesImplementation", result.aesImplementation)
             .put("measurementEngine", when {
                 isScoreBuilder -> "TB-9.0-SCORE-BUILDER"
-                isDeveloperOverride -> "TB-9.0-OVERRIDE"
-                else -> "TB-9.0"
+                isDeveloperOverride -> "TB-9.3-OVERRIDE"
+                else -> "TB-9.3"
             })
             .put("normalizedScore", if (result.valid) Baseline.score(this, result.workloadId, result.throughput) ?: JSONObject.NULL else JSONObject.NULL)
             .put("scoreVersion", Baseline.VERSION)
-    }
-
-    private fun intList(array: JSONArray?): List<Int> {
-        if (array == null) return emptyList()
-        return (0 until array.length()).mapNotNull { array.optInt(it, -1).takeIf { id -> id >= 0 } }
     }
 
     private fun parseCpuResult(item: JSONObject): CpuResult {
@@ -1448,6 +1570,7 @@ class MainActivity : ComponentActivity() {
                 item.optDouble("corePerformanceIndex", Double.NaN).takeIf { it.isFinite() && it > 0.0 },
             storedScore = if (item.isNull("normalizedScore")) null else
                 item.optDouble("normalizedScore", Double.NaN).takeIf { it.isFinite() && it > 0.0 },
+            scoreVersion = item.optString("scoreVersion", ""),
             pinAttempts = item.optInt("pinAttempts", 0),
             pinErrno = item.optInt("pinErrno", 0),
             affinityMaskAfterPin = item.optInt("affinityMaskCountAfterPin", -1),
@@ -1455,7 +1578,14 @@ class MainActivity : ComponentActivity() {
             affinityMaskAtMeasureStart = item.optInt("affinityMaskCountAtMeasureStart", -1),
             affinityMaskAtMeasureEnd = item.optInt("affinityMaskCountAtMeasureEnd", -1),
             nativeAffinityError = item.optString("nativeAffinityError", item.optString("error", "")),
-            unavailableCpus = intList(item.optJSONArray("unavailableCpus"))
+            tolerantPlacement = item.optBoolean("tolerantPlacement", false),
+            coresExpected = item.optInt("coresExpected", 0),
+            placementEvents = item.optInt("placementEvents", 0),
+            repins = item.optInt("repins", 0),
+            discardedSlices = item.optInt("discardedSlices", 0),
+            unavailableCpus = jsonIntList(item.optJSONArray("unavailableCpus")),
+            restrictedCpus = jsonIntList(item.optJSONArray("restrictedCpus")),
+            aesImplementation = item.optString("aesImplementation", "")
         )
     }
 
@@ -1488,7 +1618,12 @@ class MainActivity : ComponentActivity() {
             if (!result.valid) return null
             (result.storedScore ?: Baseline.score(this, id, result.throughput)) ?: return null
         }
-        return Baseline.geometricMean(scores)
+        // Crypto-weighted aggregate only for results on the current baseline;
+        // runs saved by older versions keep the equal-weight total they had.
+        return if ((0..9).all { byId[it]?.scoreVersion == Baseline.VERSION })
+            Baseline.weightedAggregate((0..9).zip(scores).toMap())
+        else
+            Baseline.geometricMean(scores)
     }
 
     private fun formatRawThroughput(result: CpuResult): String {
@@ -1510,7 +1645,8 @@ class MainActivity : ComponentActivity() {
         return when (result.workloadId) {
             0 -> String.format(Locale.US, "%.0f MPix/s", value / 1_000_000.0)
             1 -> String.format(Locale.US, "%,.0f solves/s", value)
-            2 -> String.format(Locale.US, "%,.0f MB/s", value / 1_000_000.0)
+            2 -> String.format(Locale.US, "%,.0f MB/s", value / 1_000_000.0) +
+                (if (result.aesImplementation.isNotBlank()) " · ${result.aesImplementation}" else "")
             3 -> String.format(Locale.US, "%.0f MPix/s", value / 1_000_000.0)
             4 -> String.format(Locale.US, "%.0f M pair interactions/s", value / 1_000_000.0)
             5 -> String.format(Locale.US, "%.2f M FP32 lattice-cell updates/s", value / 1_000_000.0)
@@ -1522,8 +1658,10 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // Scores below 10 (for example software AES on an ARMv7 phone against the
+    // hardware-AES Nokia reference) keep one decimal so they do not collapse to 0/1/2.
     private fun formatScore(score: Double?): String =
-        score?.let { String.format(Locale.US, "%.0f", it) } ?: "—"
+        score?.let { String.format(Locale.US, if (it < 10.0) "%.1f" else "%.0f", it) } ?: "—"
 
     private fun scoreLabel(result: CpuResult): String {
         if (!result.valid) return "Invalid affinity"
@@ -1826,11 +1964,24 @@ class MainActivity : ComponentActivity() {
             )
         }
         val invalid = results.count { !it.valid }
-        val notice = when {
-            invalid > 0 -> "$invalid workload result(s) failed validation and were not included in the score."
-            results.isEmpty() -> "No valid workload results were recorded."
-            else -> null
+        val partialRows = multi.filter { it.partial }
+        val partialNotice = if (partialRows.isEmpty()) null else {
+            val used = partialRows.minOf { it.threadsUsed }
+            val expected = partialRows.maxOf { it.coresExpected }
+            val offline = partialRows.flatMap { it.unavailableCpus }.distinct().sorted()
+            val restricted = partialRows.flatMap { it.restrictedCpus }.distinct().sorted()
+            buildString {
+                append("Multi-core ran on $used of $expected CPUs in at least one workload")
+                if (offline.isNotEmpty()) append(" · could not be brought online: ${offline.joinToString()}")
+                if (restricted.isNotEmpty()) append(" · restricted by the system: ${restricted.joinToString()}")
+                append(". The score reflects the cores the device made available.")
+            }
         }
+        val notice = listOfNotNull(
+            if (invalid > 0) "$invalid workload result(s) failed validation and were not included in the score." else null,
+            if (results.isEmpty()) "No valid workload results were recorded." else null,
+            partialNotice
+        ).joinToString(" ").ifBlank { null }
         return UiElement.CpuResults(lanes, isScoreBuilder, isDeveloperOverride, notice)
     }
 
@@ -1854,14 +2005,169 @@ class MainActivity : ComponentActivity() {
         }.filter { it.workloads.isNotEmpty() }
     }
 
+    // ---- 0.9.7 local leaderboard and Compare -------------------------------
+
+    private val leaderboardCategories = listOf(
+        listOf(1, 8, 9),        // Integer
+        listOf(3, 4, 5, 6, 7),  // Floating Point
+        listOf(2),              // Crypto
+        listOf(0)               // Video / Media
+    )
+
+    /** Overall and category scores of one lane of a run, or null if incomplete. */
+    private fun leaderboardScores(rows: List<CpuResult>): Leaderboard.Scores? {
+        val overall = cpuScore(rows) ?: return null
+        return Leaderboard.Scores(overall, leaderboardCategories.map { categoryScore(rows, it) })
+    }
+
+    private fun leaderboardResultsElement(
+        resultsElement: UiElement.CpuResults,
+        results: List<CpuResult>,
+        ownName: String,
+        ownSubtitle: String,
+        initialTab: Int,
+        reopen: (Int) -> Unit
+    ): UiElement {
+        val board = Leaderboard.load(this)
+        val sameScale = board.scoreVersion == Baseline.VERSION &&
+            results.isNotEmpty() && results.all { it.scoreVersion == Baseline.VERSION }
+        val ownSingle = if (sameScale) leaderboardScores(results.filter { it.mode == "SINGLE" }) else null
+        val ownMulti = if (sameScale) leaderboardScores(results.filter { it.mode == "MULTI" }) else null
+        resultsTab = initialTab
+        fun lane(isMulti: Boolean): UiLeaderboard {
+            val own = if (isMulti) ownMulti else ownSingle
+            val modeLabel = if (isMulti) "Multi Core" else "Single Core"
+            val others = board.devices.mapNotNull { device ->
+                val scores = (if (isMulti) device.multi else device.single) ?: return@mapNotNull null
+                device to scores
+            }.sortedBy { it.second.overall }
+            val entries = mutableListOf<UiLeaderboardEntry>()
+            if (own != null) {
+                entries += UiLeaderboardEntry(
+                    name = ownName,
+                    subtitle = ownSubtitle,
+                    score = own.overall,
+                    scoreText = formatScore(own.overall),
+                    sections = leaderboardSectionLabels(own),
+                    isOwn = true,
+                    onCompare = null
+                )
+            }
+            others.forEach { (device, scores) ->
+                entries += UiLeaderboardEntry(
+                    name = device.name,
+                    subtitle = device.soc,
+                    score = scores.overall,
+                    scoreText = formatScore(scores.overall),
+                    sections = leaderboardSectionLabels(scores),
+                    isOwn = false,
+                    onCompare = own?.let { ownScores ->
+                        {
+                            showCompare(ownName, ownSubtitle, ownScores, device.name, device.soc, scores, isMulti) {
+                                reopen(if (isMulti) 2 else 1)
+                            }
+                        }
+                    }
+                )
+            }
+            val notice = when {
+                !sameScale -> "This run was scored on an older scale, so it is not placed on the leaderboard."
+                own == null -> "This run has no complete $modeLabel score, so it is not placed on the leaderboard."
+                else -> null
+            }
+            return UiLeaderboard(isMulti, entries, notice)
+        }
+        return UiElement.ResultsWithLeaderboard(
+            results = resultsElement,
+            single = lane(false),
+            multi = lane(true),
+            initialTab = initialTab,
+            onTabChanged = { resultsTab = it }
+        )
+    }
+
+    private fun leaderboardSectionLabels(scores: Leaderboard.Scores): List<Pair<String, String>> =
+        Leaderboard.SECTIONS.mapIndexed { index, (_, label) ->
+            val shortLabel = when (label) {
+                "Floating Point" -> "FP"
+                "Video / Media" -> "Media"
+                else -> label
+            }
+            shortLabel to formatScore(scores.sections.getOrNull(index))
+        }
+
+    /** Own score relative to the target: +25% means own = 1.25 x target. */
+    private fun comparePercent(own: Double?, target: Double?): Pair<String, Boolean?> {
+        if (own == null || target == null || own <= 0.0 || target <= 0.0) return "—" to null
+        val relative = own / target - 1.0
+        val magnitude = kotlin.math.abs(relative) * 100.0
+        if (magnitude < 0.05) return "±0%" to null
+        val number = if (magnitude < 10.0) String.format(Locale.US, "%.1f", magnitude)
+            else String.format(Locale.US, "%.0f", magnitude)
+        return (if (relative > 0.0) "+$number%" else "−$number%") to (relative > 0.0)
+    }
+
+    private fun showCompare(
+        ownName: String,
+        ownSubtitle: String,
+        own: Leaderboard.Scores,
+        targetName: String,
+        targetSoc: String,
+        target: Leaderboard.Scores,
+        isMulti: Boolean,
+        back: () -> Unit
+    ) {
+        compareReturn = back
+        baseLayout("Compare")
+        val modeLabel = if (isMulti) "Multi Core" else "Single Core"
+        val rows = mutableListOf<UiCompareRow>()
+        comparePercent(own.overall, target.overall).let { (text, advantage) ->
+            rows += UiCompareRow("$modeLabel score", own.overall, formatScore(own.overall), target.overall,
+                formatScore(target.overall), text, advantage, headline = true)
+        }
+        Leaderboard.SECTIONS.forEachIndexed { index, (_, label) ->
+            val ownValue = own.sections.getOrNull(index)
+            val targetValue = target.sections.getOrNull(index)
+            val (text, advantage) = comparePercent(ownValue, targetValue)
+            rows += UiCompareRow(label, ownValue, formatScore(ownValue), targetValue, formatScore(targetValue), text, advantage)
+        }
+        screenElements += UiElement.Compare(
+            UiCompare(
+                ownName = ownName,
+                ownSubtitle = ownSubtitle,
+                targetName = targetName,
+                targetSubtitle = targetSoc,
+                modeLabel = modeLabel,
+                isMulti = isMulti,
+                rows = rows,
+                footnote = "Percentages compare $ownName with $targetName: +25% means your score is 1.25× theirs, " +
+                    "−20% means it is 0.8× theirs. Leaderboard devices were measured at stock frequencies on the same " +
+                    "scoring scale (${Baseline.VERSION})."
+            )
+        )
+        addAction("Back to leaderboard", primary = true) { back() }
+    }
+
     private fun showCpuResults(
         results: List<CpuResult>,
         isDeveloperOverride: Boolean = false,
-        isScoreBuilder: Boolean = false
+        isScoreBuilder: Boolean = false,
+        initialTab: Int = 0
     ) {
         running = false
         baseLayout(if (isScoreBuilder) "Optimized results" else "Benchmark results")
-        screenElements += cpuResultsElement(results, isDeveloperOverride, isScoreBuilder)
+        val resultsElement = cpuResultsElement(results, isDeveloperOverride, isScoreBuilder)
+        if (isDeveloperOverride || isScoreBuilder) {
+            // Score Builder and developer override screens are unchanged.
+            screenElements += resultsElement
+        } else {
+            screenElements += leaderboardResultsElement(
+                resultsElement, results,
+                ownName = "Your device",
+                ownSubtitle = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+                initialTab = initialTab
+            ) { tab -> showCpuResults(results, initialTab = tab) }
+        }
         addAction(if (isDeveloperOverride || isScoreBuilder) "Developer settings" else "CPU benchmark", primary = true) {
             if (isDeveloperOverride || isScoreBuilder) showDeveloperSettings() else buildHome(HomeSection.CPU)
         }
@@ -1882,21 +2188,23 @@ class MainActivity : ComponentActivity() {
         addAction("Benchmark history") { showHistory() }
     }
 
-    private fun memoryPlans(kind: MemoryRunKind, streamArrayBytes: Long): List<MemoryPlan> {
+    private fun memoryPlans(kind: MemoryRunKind, streamArrayBytes: Long, latencyMaxBytes: Long): List<MemoryPlan> {
         val plans = mutableListOf<MemoryPlan>()
         if (kind == MemoryRunKind.FULL || kind == MemoryRunKind.CACHE) {
-            val sizes = listOf(
-                16L * 1024L,
-                64L * 1024L,
-                256L * 1024L,
-                1L * 1024L * 1024L,
-                4L * 1024L * 1024L
-            )
-            sizes.forEach { bytes ->
+            // TRIAD touches three arrays, so the working set is 3x the array
+            // size. 0.9.0 started at 16 KiB per array (48 KiB), which already
+            // spilled out of a 32 KiB L1D; the sweep now starts at 4 KiB per
+            // array (12 KiB) and doubles up to 4 MiB per array (12 MiB).
+            // Every worker owns its arrays, so multi-core runs keep the same
+            // per-core footprint instead of splitting it between threads.
+            var bytes = 4L * 1024L
+            while (bytes <= 4L * 1024L * 1024L) {
                 plans += MemoryPlan(
                     "CACHE", 3, "TRIAD", bytes, 800,
-                    "Cache sweep · ${formatBytes(bytes)} per array"
+                    "Cache sweep · ${formatBytes(bytes * 3L)} working set (3 × ${formatBytes(bytes)})",
+                    perThreadArrays = true
                 )
+                bytes *= 2L
             }
         }
         if (kind == MemoryRunKind.FULL || kind == MemoryRunKind.STREAM) {
@@ -1905,6 +2213,16 @@ class MainActivity : ComponentActivity() {
                     "STREAM", id, name, streamArrayBytes, 1500,
                     "Large-array streaming · $name"
                 )
+            }
+        }
+        if (kind == MemoryRunKind.FULL || kind == MemoryRunKind.LATENCY) {
+            // 4 KiB to latencyMaxBytes in 2^k and 1.5 x 2^k steps.
+            var bytes = 4L * 1024L
+            while (bytes <= latencyMaxBytes) {
+                listOf(bytes, bytes + bytes / 2L).filter { it <= latencyMaxBytes }.forEach { size ->
+                    plans += MemoryPlan("LATENCY", -1, "LATENCY", size, 0, "Latency · ${formatBytes(size)}")
+                }
+                bytes *= 2L
             }
         }
         return plans
@@ -1931,10 +2249,19 @@ class MainActivity : ComponentActivity() {
         val profile = try { JSONObject(BenchmarkNative.getMemoryInfo()) } catch (_: Exception) { JSONObject() }
         val streamArrayBytes = profile.optLong("recommendedArrayBytes", 16L * 1024L * 1024L)
             .coerceIn(8L * 1024L * 1024L, 32L * 1024L * 1024L)
-        val plans = memoryPlans(kind, streamArrayBytes)
+        // Latency sweep: up to 256 MiB (DRAM, well past any mobile L3/SLC),
+        // limited to 1/8 of RAM on small devices.
+        val totalRam = profile.optLong("totalRamBytes", 0L)
+        val latencyMaxBytes = if (totalRam > 0L) minOf(256L * 1024L * 1024L, totalRam / 8L)
+            .coerceAtLeast(16L * 1024L * 1024L) else 64L * 1024L * 1024L
+        val plans = memoryPlans(kind, streamArrayBytes, latencyMaxBytes)
         val threads = if (multiMode) runnableCpus.size.coerceAtLeast(1) else 1
         val targetCpu = cpuId ?: -1
         val chosenCpus = if (cpuId != null) listOf(cpuId) else runnableCpus.map { it.id }
+        // Latency is a single dependent chain, so it always runs on one CPU:
+        // the selected one, or the startup single-core target in multi mode.
+        val latencyCpu = cpuId ?: automaticSingleCoreCpu(cpus.filter { it.possible }.map { it.id }.toSet())
+            ?: runnableCpus.first().id
 
         running = true
         cancelRequested = false
@@ -1942,40 +2269,68 @@ class MainActivity : ComponentActivity() {
         executor.execute {
             val results = mutableListOf<MemoryResult>()
             var completed = 0
+            var skippedLatencyPlans = 0
             val startWall = System.currentTimeMillis()
             val startElapsed = SystemClock.elapsedRealtime()
             try {
                 for ((index, plan) in plans.withIndex()) {
                     if (cancelRequested) break
+                    if (plan.category == "LATENCY" && skippedLatencyPlans > 0) {
+                        skippedLatencyPlans++
+                        continue
+                    }
                     postProgress(
                         plan.label,
-                        if (multiMode) "Measuring performance across available CPU cores"
-                        else "Measuring performance on the selected CPU",
+                        when {
+                            plan.category == "LATENCY" -> "Random pointer chase on CPU $latencyCpu"
+                            multiMode -> "Measuring performance across available CPU cores"
+                            else -> "Measuring performance on the selected CPU"
+                        },
                         completed,
                         plans.size
                     )
-                    val data = JSONObject(
-                        BenchmarkNative.runMemoryWorkload(
-                            plan.kernelId,
-                            threads,
-                            plan.durationMs,
-                            targetCpu,
-                            plan.arrayBytes
+                    if (plan.category == "LATENCY") {
+                        val data = JSONObject(BenchmarkNative.runLatencyPoint(latencyCpu, plan.arrayBytes))
+                        if (!data.optBoolean("ok", false)) {
+                            val error = data.optString("error", "unknown error")
+                            // Graceful end of the sweep when the device cannot
+                            // give us a larger buffer; smaller sizes are kept.
+                            if (error == "allocation_failed" && results.any { it.category == "LATENCY" }) {
+                                skippedLatencyPlans = 1
+                                continue
+                            }
+                            throw IllegalStateException("Memory workload ${plan.label} failed: $error")
+                        }
+                        results += parseMemoryResult(data, plan, "SINGLE", latencyCpu)
+                    } else {
+                        val data = JSONObject(
+                            BenchmarkNative.runMemoryWorkload(
+                                plan.kernelId,
+                                threads,
+                                plan.durationMs,
+                                targetCpu,
+                                plan.arrayBytes,
+                                plan.perThreadArrays
+                            )
                         )
-                    )
-                    if (!data.optBoolean("ok", false)) {
-                        throw IllegalStateException("Memory workload ${plan.label} failed: ${data.optString("error", "unknown error")}")
+                        if (!data.optBoolean("ok", false)) {
+                            throw IllegalStateException("Memory workload ${plan.label} failed: ${data.optString("error", "unknown error")}")
+                        }
+                        results += parseMemoryResult(data, plan, if (multiMode) "MULTI" else "SINGLE", cpuId)
                     }
-                    results += parseMemoryResult(data, plan, if (multiMode) "MULTI" else "SINGLE", cpuId)
                     completed++
-                    if (index != plans.lastIndex &&
+                    // The latency chase is a single light thread: no rest
+                    // between two latency points. Other plans keep the 1 s rest.
+                    val next = plans.getOrNull(index + 1)
+                    val bothLatency = plan.category == "LATENCY" && next?.category == "LATENCY"
+                    if (index != plans.lastIndex && !bothLatency &&
                         !coolDown(1, "Memory test cooldown", completed, plans.size)
                     ) break
                 }
 
                 // Keep complete memory measurements even if an affinity check fails;
                 // the result is marked invalid and is not silently discarded.
-                if (!cancelRequested && results.size == plans.size) {
+                if (!cancelRequested && results.size + skippedLatencyPlans == plans.size) {
                     val duration = SystemClock.elapsedRealtime() - startElapsed
                     val run = makeRunRecord(
                         "MEMORY",
@@ -1984,7 +2339,7 @@ class MainActivity : ComponentActivity() {
                         if (multiMode) threads else 1,
                         chosenCpus
                     )
-                    run.put("measurementEngine", "TB-6.0")
+                    run.put("measurementEngine", "TB-6.3")
                     run.put("cpuTopology", cpuTopologyJson(cpus))
                     run.put("memoryMode", if (multiMode) "MULTI" else "SINGLE")
                     run.put("memoryResults", JSONArray().apply {
@@ -1992,6 +2347,10 @@ class MainActivity : ComponentActivity() {
                     })
                     run.put("streamArrayBytes", streamArrayBytes)
                     run.put("largestCpuCacheBytes", profile.optLong("largestCpuCacheBytes", 0L))
+                    if (results.any { it.category == "LATENCY" }) {
+                        run.put("latencyCpu", latencyCpu)
+                        run.put("latencySweepTruncated", skippedLatencyPlans > 0)
+                    }
                     appendHistory(run)
                     runOnUiThread { showMemoryResults(results, run) }
                 } else {
@@ -2024,6 +2383,9 @@ class MainActivity : ComponentActivity() {
     ): MemoryResult {
         val array = data.optJSONArray("executionCpus") ?: JSONArray()
         val observed = (0 until array.length()).mapNotNull { array.optInt(it, -1).takeIf { id -> id >= 0 } }
+        // Multi-core runs report the CPUs the native runner actually pinned
+        // (every present CPU it could activate).
+        val nativeTargets = jsonIntList(data.optJSONArray("targetCpus"))
         return MemoryResult(
             category = plan.category,
             kernelId = plan.kernelId,
@@ -2041,7 +2403,11 @@ class MainActivity : ComponentActivity() {
             executionCpus = observed,
             executionCpusEnd = (0 until (data.optJSONArray("executionCpusEnd") ?: JSONArray()).length())
                 .mapNotNull { i -> data.optJSONArray("executionCpusEnd")?.optInt(i, -1)?.takeIf { it >= 0 } },
-            expectedCpus = if (mode == "SINGLE") listOfNotNull(cpuId) else cpus.filter { it.runnable }.map { it.id }.sorted()
+            expectedCpus = if (mode == "SINGLE") listOfNotNull(cpuId)
+                else nativeTargets.ifEmpty { cpus.filter { it.runnable }.map { it.id } }.sorted(),
+            latencyNs = if (plan.category == "LATENCY")
+                data.optDouble("latencyNs", Double.NaN).takeIf { it.isFinite() && it > 0.0 } else null,
+            perThreadArrays = data.optBoolean("perThreadArrays", false)
         )
     }
 
@@ -2063,6 +2429,8 @@ class MainActivity : ComponentActivity() {
             .put("executionCpus", JSONArray(result.executionCpus))
             .put("executionCpusEnd", JSONArray(result.executionCpusEnd))
             .put("expectedCpus", JSONArray(result.expectedCpus))
+            .put("latencyNs", result.latencyNs ?: JSONObject.NULL)
+            .put("perThreadArrays", result.perThreadArrays)
     }
 
     private fun parseMemoryResult(item: JSONObject): MemoryResult {
@@ -2087,16 +2455,25 @@ class MainActivity : ComponentActivity() {
             executionCpusEnd = (0 until (item.optJSONArray("executionCpusEnd") ?: JSONArray()).length())
                 .mapNotNull { i -> item.optJSONArray("executionCpusEnd")?.optInt(i, -1)?.takeIf { it >= 0 } },
             expectedCpus = (0 until (item.optJSONArray("expectedCpus") ?: JSONArray()).length())
-                .mapNotNull { i -> item.optJSONArray("expectedCpus")?.optInt(i, -1)?.takeIf { it >= 0 } }
+                .mapNotNull { i -> item.optJSONArray("expectedCpus")?.optInt(i, -1)?.takeIf { it >= 0 } },
+            latencyNs = if (item.isNull("latencyNs")) null else
+                item.optDouble("latencyNs", Double.NaN).takeIf { it.isFinite() && it > 0.0 },
+            perThreadArrays = item.optBoolean("perThreadArrays", false)
         )
     }
 
     private fun formatBytes(bytes: Long): String {
         val kib = 1024.0
         val mib = kib * 1024.0
+        // One decimal for small non-integral values (1.5 MiB, 6 KiB stays 6);
+        // 0.9.0 rounded 1.5 MiB to "2 MiB".
+        fun scaled(value: Double, unit: String): String =
+            if (value < 10.0 && kotlin.math.abs(value - Math.rint(value)) > 1e-9)
+                String.format(Locale.US, "%.1f %s", value, unit)
+            else String.format(Locale.US, "%.0f %s", value, unit)
         return when {
-            bytes >= mib -> String.format(Locale.US, "%.0f MiB", bytes / mib)
-            bytes >= kib -> String.format(Locale.US, "%.0f KiB", bytes / kib)
+            bytes >= mib -> scaled(bytes / mib, "MiB")
+            bytes >= kib -> scaled(bytes / kib, "KiB")
             else -> "$bytes B"
         }
     }
@@ -2116,8 +2493,10 @@ class MainActivity : ComponentActivity() {
             addText("LARGE-ARRAY STREAMING", 18f)
             stream.forEach { addMemoryResult(it) }
         }
+        addLatencySection(results.filter { it.category == "LATENCY" }, savedRun?.optBoolean("latencySweepTruncated", false) == true)
         addText(
             "Bandwidth is logical data read + written by the test kernel, expressed in decimal GB/s. " +
+                "Cache sweep sizes are the working set per core (three TRIAD arrays). " +
                 "Large-array streaming is DRAM-oriented; cache residency and physical bus traffic are not directly measured.",
             11f,
             null
@@ -2128,14 +2507,34 @@ class MainActivity : ComponentActivity() {
 
     private fun addMemoryResult(result: MemoryResult) {
         val gbps = result.throughputBytesPerSec / 1_000_000_000.0
-        val title = if (result.category == "CACHE") {
-            "${formatBytes(result.arrayBytes)} per array · TRIAD"
-        } else {
-            "${result.kernel} · ${formatBytes(result.arrayBytes)} per array"
+        val title = when {
+            result.category == "CACHE" && result.perThreadArrays ->
+                "${formatBytes(result.arrayBytes * 3L)} per core · TRIAD (3 × ${formatBytes(result.arrayBytes)})"
+            result.category == "CACHE" -> "${formatBytes(result.arrayBytes)} per array · TRIAD"
+            else -> "${result.kernel} · ${formatBytes(result.arrayBytes)} per array"
         }
         addText("$title   ${String.format(Locale.US, "%.0f", gbps)} GB/s", 15f)
         addText("Working set ${formatBytes(result.totalWorkingSetBytes)}", 12f)
         if (!result.valid) addText("This measurement could not be validated and is excluded from comparisons.", 12f, warning = true)
+    }
+
+    private fun addLatencySection(latency: List<MemoryResult>, truncated: Boolean) {
+        if (latency.isEmpty()) return
+        val cpu = latency.firstOrNull()?.cpuId
+        addText("MEMORY LATENCY · POINTER CHASE" + (cpu?.let { " · CPU $it" } ?: ""), 18f)
+        latency.forEach { result ->
+            val ns = result.latencyNs
+            val value = if (ns == null) "—" else if (ns < 10.0) String.format(Locale.US, "%.2f ns", ns)
+                else String.format(Locale.US, "%.1f ns", ns)
+            addText("${formatBytes(result.arrayBytes)}   $value", 15f)
+            if (!result.valid) addText("This measurement could not be validated and is excluded from comparisons.", 12f, warning = true)
+        }
+        addText(
+            "One dependent load per 64-byte line in a single random cycle, so prefetchers cannot help. " +
+                "Large sizes include TLB misses, as in other full-random latency tests.",
+            11f
+        )
+        if (truncated) addText("The largest sizes were skipped because the device could not allocate them.", 12f, warning = true)
     }
 
     private fun makeRunRecord(
@@ -2185,9 +2584,9 @@ class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     private fun currentAppVersion(): String {
         return try {
-            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.9.0"
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.9.7"
         } catch (_: Exception) {
-            "0.9.0"
+            "0.9.7"
         }
     }
 
@@ -2286,7 +2685,7 @@ class MainActivity : ComponentActivity() {
         addInfoLine("Duration", formatDuration(run.optLong("durationMs", 0L)))
     }
 
-    private fun showHistoryDetails(run: JSONObject) {
+    private fun showHistoryDetails(run: JSONObject, initialTab: Int = 0) {
         val suite = run.optString("suite", "LEGACY")
         baseLayout(when (suite) {
             "CPU" -> when (run.optString("benchmarkType")) {
@@ -2302,11 +2701,18 @@ class MainActivity : ComponentActivity() {
             "CPU" -> {
                 val array = run.optJSONArray("results") ?: JSONArray()
                 val results = (0 until array.length()).mapNotNull { array.optJSONObject(it)?.let { obj -> parseCpuResult(obj) } }
-                renderCpuHistoryResults(
-                    results,
-                    isDeveloperOverride = run.optString("benchmarkType") == "DEVELOPER_OVERRIDE",
-                    isScoreBuilder = run.optString("benchmarkType") == "SCORE_BUILDER"
-                )
+                val historyOverride = run.optString("benchmarkType") == "DEVELOPER_OVERRIDE"
+                val historyScoreBuilder = run.optString("benchmarkType") == "SCORE_BUILDER"
+                if (historyOverride || historyScoreBuilder) {
+                    renderCpuHistoryResults(results, historyOverride, historyScoreBuilder)
+                } else {
+                    screenElements += leaderboardResultsElement(
+                        cpuResultsElement(results), results,
+                        ownName = "This run",
+                        ownSubtitle = run.optString("device", "").ifBlank { formatDate(run.optLong("date", 0L)) },
+                        initialTab = initialTab
+                    ) { tab -> showHistoryDetails(run, tab) }
+                }
             }
             "MEMORY" -> {
                 val array = run.optJSONArray("memoryResults") ?: JSONArray()
@@ -2321,6 +2727,7 @@ class MainActivity : ComponentActivity() {
                     addText("LARGE-ARRAY STREAMING", 17f)
                     stream.forEach { addMemoryResult(it) }
                 }
+                addLatencySection(results.filter { it.category == "LATENCY" }, run.optBoolean("latencySweepTruncated", false))
                 if (results.any { !it.valid }) {
                     addText("One or more memory measurements could not be validated and are excluded from comparisons.", 12f, warning = true)
                 }
