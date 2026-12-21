@@ -1956,7 +1956,7 @@ class MainActivity : ComponentActivity() {
     }
 
     // Scores below 10 (for example software AES on an ARMv7 phone against the
-    // hardware-AES Nokia reference) keep one decimal so they do not collapse to 0/1/2.
+    // hardware-AES reference) keep one decimal so they do not collapse to 0/1/2.
     private fun formatScore(score: Double?): String =
         score?.let { String.format(Locale.US, if (it < 10.0) "%.1f" else "%.0f", it) } ?: "—"
 

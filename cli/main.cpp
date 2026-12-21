@@ -1,6 +1,6 @@
 // Insomniac desktop CLI (Linux, macOS, Windows). Runs the same benchmark
 // sequence and defaults as the Android app: multi-core suite, cooldown, then
-// the single-core suite on the strongest core, scored against the Nokia 8.
+// the single-core suite on the strongest core, scored on the TB-9.5 scale.
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
 #include "insomniac_result.hpp"
@@ -76,7 +76,7 @@ void usage() {
         "  --res <WxH>          render resolution (default 1920x1080, used for scores)\n"
         "  --gpu-duration <s>   measurement time (default 15)\n"
         "  --dump <file.ppm>    save frame 300 as an image\n",
-        ins_engine_version(), ins_platform(), INS_SCORE_VERSION);
+        ins_engine_version(), ins_platform(), INS_SCORE_NAME);
 }
 
 int pick_single_core_cpu(bool quiet) {
@@ -121,7 +121,7 @@ struct ConsoleSink : insfe::CpuRunSink {
 };
 
 int run_suite(const Options& o) {
-    std::printf("Insomniac %s · %s · score generation %s\n", ins_engine_version(), ins_platform(), INS_SCORE_VERSION);
+    std::printf("Insomniac %s · %s · score generation %s\n", ins_engine_version(), ins_platform(), INS_SCORE_NAME);
     std::printf("Placement: %s\n\n", ins_affinity_supported() ? "hard affinity" : "scheduler QoS (no affinity API)");
     insfe::CpuRunOptions ro;
     ro.multi = o.multi;
@@ -137,7 +137,7 @@ int run_suite(const Options& o) {
     if (o.single) std::printf("Single-core %.0f", r.singleScore);
     if (o.single && o.multi) std::printf("   ·   ");
     if (o.multi) std::printf("Multi-core %.0f", r.multiScore);
-    std::printf("   (Nokia 8 / Snapdragon 835 multi-core = 800)%s\n", r.valid ? "" : "  [RESULT INVALID]");
+    std::printf("%s\n", r.valid ? "" : "  [RESULT INVALID]");
     if (o.resultPath) {
         sink.result.frontend = "cli";
         sink.result.set_cpu_scores(r.singleScore, r.multiScore, o.cooldownMs);

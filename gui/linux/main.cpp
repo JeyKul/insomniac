@@ -157,7 +157,7 @@ std::vector<std::string> system_info_lines() {
     if (!model.empty()) lines.push_back("cpu " + model);
     const std::string mem = first_line_with("/proc/meminfo", "MemTotal");
     if (!mem.empty()) lines.push_back("ram " + mem);
-    lines.push_back(std::string("engine: ") + ins_engine_version() + ", score generation " + INS_SCORE_VERSION +
+    lines.push_back(std::string("engine: ") + ins_engine_version() + ", score generation " + INS_SCORE_NAME +
                     ", placement " + (ins_affinity_supported() ? "hard affinity" : "scheduler QoS"));
     return lines;
 }
@@ -205,7 +205,7 @@ int run_worker(int argc, char** argv) {
     const std::string logPath = logs_dir() + "/run-" + timestamp_for_file() + ".log";
     g_logFd = open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     emit("LOG\t" + logPath);
-    log_line(std::string("Insomniac ") + ins_engine_version() + " (" + ins_platform() + "), score " + INS_SCORE_VERSION);
+    log_line(std::string("Insomniac ") + ins_engine_version() + " (" + ins_platform() + "), score " + INS_SCORE_NAME);
     for (const std::string& line : system_info_lines()) log_line(line);
     log_line("cpu: " + insfe::Json(ins_get_cpu_info()).text);
     log_line("memory: " + insfe::Json(ins_get_memory_info()).text);
@@ -503,7 +503,7 @@ void fill_cpu_lists() {
 void save_results() {
     const std::string path = home_dir() + "/insomniac-results-" + timestamp_for_file() + ".txt";
     std::ofstream f(path);
-    f << "Insomniac " << ins_engine_version() << " · Linux · score generation " << INS_SCORE_VERSION << "\n"
+    f << "Insomniac " << ins_engine_version() << " · Linux · score generation " << INS_SCORE_NAME << "\n"
       << "Single-core: " << g.scoreSingle << "\nMulti-core: " << g.scoreMulti << "\nGPU: " << g.scoreGpu << "\n\n";
     for (const Row& r : g.rows) f << r.phase << "\t" << r.test << "\t" << r.throughput << "\t" << r.score << "\t" << r.note << "\n";
     g.notice = f ? "Saved to " + path : "Could not write " + path;

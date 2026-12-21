@@ -217,7 +217,7 @@ std::vector<std::string> system_info_lines() {
                             : "battery unknown";
         lines.push_back(std::string("power: ") + ac + ", " + battery);
     }
-    lines.push_back(std::string("engine: ") + ins_engine_version() + ", score generation " + INS_SCORE_VERSION +
+    lines.push_back(std::string("engine: ") + ins_engine_version() + ", score generation " + INS_SCORE_NAME +
                     ", placement " + (ins_affinity_supported() ? "hard affinity" : "scheduler QoS"));
     return lines;
 }
@@ -268,7 +268,7 @@ int run_worker(int argc, wchar_t** argv) {
 
     auto arg = [&](int i) { return i < argc ? _wtoi(argv[i]) : 0; };
     const std::wstring kind = argc > 2 ? argv[2] : L"";
-    log_line(std::string("Insomniac ") + ins_engine_version() + " (" + ins_platform() + "), score " + INS_SCORE_VERSION);
+    log_line(std::string("Insomniac ") + ins_engine_version() + " (" + ins_platform() + "), score " + INS_SCORE_NAME);
     for (const std::string& line : system_info_lines()) log_line(line);
     log_line("cpu: " + insfe::Json(ins_get_cpu_info()).text);
     log_line("memory: " + insfe::Json(ins_get_memory_info()).text);
@@ -589,7 +589,7 @@ void update_cooldown_label() {
 
 void save_results() {
     std::wstring text = L"Insomniac " + widen(ins_engine_version()) + L" · Windows · score generation " +
-                        widen(INS_SCORE_VERSION) + L"\r\n";
+                        widen(INS_SCORE_NAME) + L"\r\n";
     wchar_t buf[256];
     GetWindowTextW(g_scoreSingle, buf, 256);
     text += std::wstring(buf) + L"\r\n";

@@ -10,7 +10,9 @@ extern "C" {
 
 #define INS_WORKLOAD_COUNT 10
 /* Scoring generation. Bump when workloads, timing rules or references change. */
-#define INS_SCORE_VERSION "TB-9.5-NOKIA8-SD835"
+#define INS_SCORE_VERSION "TB-9.5-NOKIA8-SD835"  /* stored in results; never shown */
+/* What front ends show for the scoring scale. */
+#define INS_SCORE_NAME "TB-9.5"
 /* Each workload is normalized to this many points at reference throughput. */
 #define INS_REFERENCE_POINTS 800.0
 
@@ -27,7 +29,7 @@ int ins_affinity_supported(void);        /* 1 if threads can be hard-pinned to a
 
 const char* ins_workload_name(int workload);
 const char* ins_workload_unit(int workload);
-/* Nokia 8 (Snapdragon 835) multi-core reference throughput for this workload. */
+/* Reference throughput for this workload (= 800 points on the TB-9.5 scale). */
 double ins_reference_throughput(int workload);
 /* 800 * throughput / reference, or 0 if not computable. */
 double ins_score(int workload, double throughput);

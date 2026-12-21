@@ -1,8 +1,8 @@
 # Insomniac
 
-CPU-throughput and memory benchmark with one native engine for **Android, Windows and Linux** (macOS/iOS planned). Every platform runs the same ten workloads from the same C++ source, with the same timing rules, dataset seeds, vendored zlib and compiler flags, and scores against the same Nokia 8 (Snapdragon 835) reference, so results are comparable across systems.
+CPU-throughput and memory benchmark with one native engine for **Android, Windows and Linux** (macOS/iOS planned). Every platform runs the same ten workloads from the same C++ source, with the same timing rules, dataset seeds, vendored zlib and compiler flags, and scores on the same TB-9.5 scale, so results are comparable across systems.
 
-Scoring generation `TB-9.5-NOKIA8-SD835`: each workload scores `800 × throughput / Nokia 8 multi-core throughput`, and the overall score is a weighted geometric mean of three sections (Integer 48%, Floating Point 48%, Crypto 4%). AES-256 uses ARMv8 Crypto Extensions or AES-NI where the CPU has them and a portable T-table AES otherwise.
+Scoring scale TB-9.5: each workload scores `800 × throughput / reference throughput`, and the overall score is a weighted geometric mean of three sections (Integer 48%, Floating Point 48%, Crypto 4%). AES-256 uses ARMv8 Crypto Extensions or AES-NI where the CPU has them and a portable T-table AES otherwise.
 
 ## Downloads
 
@@ -55,7 +55,7 @@ Build: `cmake -S . -B build -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang+
 
 ### Insomniac 0.9.7 Beta
 
-Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.5c re-bases the scores on the Nokia 8 measured with the 0.9.3b engine and weights the overall score by section (Integer 48%, Floating Point 48%, Crypto 4%). Version 0.9.3b was a corrective engine release on top of the 0.9.0 beta: hotplug-safe core activation and pinning, a single-core target chosen from the startup profile, keep-screen-on during runs, a bundled zlib, hardware AES where the CPU has it, allocation-free route planning, a finer cache sweep and a new memory latency sweep. Score Builder is unchanged. See `CHANGELOG.md` for the full list.
+Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.5c re-bases the scores on references measured with the 0.9.3b engine and weights the overall score by section (Integer 48%, Floating Point 48%, Crypto 4%). Version 0.9.3b was a corrective engine release on top of the 0.9.0 beta: hotplug-safe core activation and pinning, a single-core target chosen from the startup profile, keep-screen-on during runs, a bundled zlib, hardware AES where the CPU has it, allocation-free route planning, a finer cache sweep and a new memory latency sweep. Score Builder is unchanged. See `CHANGELOG.md` for the full list.
 
 ### Highlights
 
@@ -63,17 +63,17 @@ Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.5
 - Material 3 interface with a red/orange Insomniac identity, light/dark palettes, and Android 12+ dynamic tonal surfaces.
 - Clean user-facing benchmark screens. Affinity masks, worker diagnostics and internal pinning details are kept out of the standard result presentation; device details remain available in Phone Info and experimental tools remain under Developer settings.
 - Expandable Single Core and Multi Core score panels, followed by category scores and individual workload throughput.
-- Ten CPU workloads calibrated against the Nokia 8 Snapdragon 835 (MSM8998).
+- Ten CPU workloads on the TB-9.5 scoring scale.
 - Configurable CPU subtest cooldown from 0 to 10 seconds.
 - Developer-only Score Builder for manually ordered individual workload runs, a configurable rest interval, best-result retention, and a clearly marked optimized result.
 - Existing memory benchmark, device inventory, startup CPU profiler and benchmark history retained.
 
 ### Scoring
 
-The 0.9.5 Nokia 8 calibration (`TB-9.5-NOKIA8-SD835`) uses the Nokia 8 Multi-Core throughput measured with the 0.9.3b engine. Each workload is normalized against its own Nokia 8 Multi-Core reference throughput:
+The TB-9.5 scale normalizes each workload against its own reference throughput, measured multi-core with the 0.9.3b engine:
 
 ```text
-workload score = 800 × measured throughput / Nokia 8 reference throughput
+workload score = 800 × measured throughput / reference throughput
 ```
 
 The Single-Core and Multi-Core aggregate scores are a weighted geometric mean of three section scores. Each section score is the geometric mean of its workloads:
@@ -106,8 +106,8 @@ When all twenty workload/mode combinations are present, Insomniac can create an 
 ### Compatibility
 
 - Application ID: `dev.nightshot.throughputbench` (kept for in-place upgrades and history compatibility).
-- Version: `0.9.7` (version code 24). Baseline `TB-9.5-NOKIA8-SD835` (Nokia 8 = 800 Multi-Core, about 192 Single-Core).
-- Minimum Android API: 24 (Android 7.0 Nougat). Target SDK: 28 (unchanged).
+- Version: `0.9.7` (CI derives the version code from the tag). Scoring scale TB-9.5.
+- Minimum Android API: 21 (Android 5.0). Target SDK: 28 (unchanged). Vulkan from Android 7; older phones use OpenGL ES.
 - Compile SDK: 35.
 - ABI filters, NDK 27.0.12077973 and CMake 3.22.1 are unchanged. The native library no longer links the system `libz.so`; zlib 1.3.1 is bundled in `app/src/main/cpp/third_party/zlib` (zlib license).
 

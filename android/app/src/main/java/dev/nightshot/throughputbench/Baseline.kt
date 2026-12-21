@@ -5,12 +5,12 @@ import kotlin.math.exp
 import kotlin.math.ln
 
 /**
- * Insomniac 0.9.5 calibration for the Nokia 8 (Qualcomm Snapdragon 835).
+ * TB-9.5 scoring scale (VERSION is the identifier stored in results).
  *
- * Re-based on the user's Nokia 8 run with 0.9.3b (engine TB-9.3: hardware AES,
+ * Re-based on a reference run with 0.9.3b (engine TB-9.3: hardware AES,
  * bundled zlib, batched network clock, allocation-free route planner). Each
  * reference below is that run's Multi-Core throughput for the workload, so
- * the Nokia 8 scores exactly 800 on every Multi-Core workload and 800 overall.
+ * the reference device scores exactly 800 on every Multi-Core workload and 800 overall.
  * Its Single-Core aggregate computes to about 192 with the 0.9.5b section
  * weights (194 with ten equal weights).
  *

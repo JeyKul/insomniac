@@ -101,7 +101,7 @@ struct WorkloadInfo {
     int section;
 };
 
-// TB-9.5 references: Nokia 8 (Snapdragon 835) Multi-Core throughput measured
+// TB-9.5 references (800 points each): multi-core throughputs measured
 // with 0.9.3b (hardware AES, bundled zlib). Must match Baseline.kt.
 constexpr WorkloadInfo kWorkloads[INS_WORKLOAD_COUNT] = {
     {"Video encoding · x264-inspired", "pixels/s", 227977500.0, INS_SECTION_INTEGER},
