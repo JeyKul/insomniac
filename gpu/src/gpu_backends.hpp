@@ -19,9 +19,10 @@ std::string vk_run_scene(int device, int width, int height, int warmupMs, int du
                          void* nativeWindow, const char* dumpPath);
 std::string vk_run_synthetic(int test, int device, int warmupMs, int durationMs);
 
-std::string gl_get_info();
+// reduced: OpenGL ES 3.0 / OpenGL 3.3 (no compute: five tests, scene post-processing as fragment passes).
+std::string gl_get_info(bool reduced);
 std::string gl_run_scene(int device, int width, int height, int warmupMs, int durationMs, bool onscreen,
-                         void* nativeWindow, const char* dumpPath);
-std::string gl_run_synthetic(int test, int device, int warmupMs, int durationMs);
+                         void* nativeWindow, const char* dumpPath, bool reduced);
+std::string gl_run_synthetic(int test, int device, int warmupMs, int durationMs, bool reduced);
 
 } // namespace insgpu

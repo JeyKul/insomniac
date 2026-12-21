@@ -16,9 +16,18 @@ extern "C" {
  *   OpenGL ES 3.1 on Android, OpenGL 4.3 core on desktops */
 #define INS_GPU_API_VULKAN 0
 #define INS_GPU_API_OPENGL 1
+/* OpenGL ES 3.0 on Android, OpenGL 3.3 core on desktops: for GPUs and drivers
+ * without ES 3.1 / GL 4.3. No compute shaders: the compute test is reported as
+ * unsupported, the scene's bloom and sun shafts run as fragment passes, and the
+ * GPU score (five tests) carries its own score version. */
+#define INS_GPU_API_GL3 2
+#define INS_GPU_API_COUNT 3
 void ins_gpu_set_api(int api);
 int ins_gpu_get_api(void);
-const char* ins_gpu_api_name(int api); /* "Vulkan", "OpenGL" */
+const char* ins_gpu_api_name(int api); /* "Vulkan", "OpenGL ES" / "OpenGL", "OpenGL ES 3.0" / "OpenGL 3.3" */
+/* Score version of results on the selected API: INS_GPU_SCORE_VERSION, or
+ * INS_GPU_SCORE_VERSION "-GL3" for INS_GPU_API_GL3. */
+const char* ins_gpu_score_version(void);
 
 /* Devices for the selected API: {"ok":true,"api":"vulkan"|"opengl","devices":[...]}
  * or ok:false with an error. OpenGL reports the one device its context runs on. */
@@ -43,7 +52,8 @@ const char* ins_gpu_test_id(int test);
 const char* ins_gpu_test_name(int test);
 const char* ins_gpu_test_unit(int test);
 
-/* Run one subtest offscreen. Result: {"ok":..,"throughput":<units/s>,...}. */
+/* Run one subtest offscreen. Result: {"ok":..,"throughput":<units/s>,...};
+ * {"ok":false,"unsupported":true,...} when the selected API cannot run it. */
 char* ins_gpu_run_test(int test, int device, int warmupMs, int durationMs);
 
 /* 1000 = Galaxy S24 Ultra; 0 if not calibrated or throughput invalid. */

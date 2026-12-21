@@ -259,9 +259,9 @@ int run_worker(int argc, char** argv) {
     }
 #ifdef INS_HAVE_GPU
     if (kind == "gpu") {
-        // --worker gpu <api 0 Vulkan, 1 OpenGL> <device -1=default> <onscreen 0/1>:
+        // --worker gpu <api 0 Vulkan, 1 OpenGL, 2 OpenGL 3.3> <device -1=default> <onscreen 0/1>:
         // 0 runs the scored suite, 1 one flight through the Sakura scene in a window.
-        ins_gpu_set_api(arg(3) == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
+        ins_gpu_set_api(arg(3) == 2 ? INS_GPU_API_GL3 : arg(3) == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
         const int device = argc > 4 ? arg(4) : -1;
         const bool onscreen = arg(5) == 1;
         log_line("gpu: " + insfe::Json(ins_gpu_get_info()).text);

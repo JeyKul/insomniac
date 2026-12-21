@@ -60,6 +60,9 @@ constexpr GLenum GL_VENDOR = 0x1F00, GL_RENDERER = 0x1F01, GL_VERSION = 0x1F02, 
 constexpr GLenum GL_EXTENSIONS = 0x1F03, GL_NUM_EXTENSIONS = 0x821D, GL_MAJOR_VERSION = 0x821B, GL_MINOR_VERSION = 0x821C;
 constexpr GLenum GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS = 0x90EB;
 constexpr GLenum GL_NO_ERROR = 0, GL_OUT_OF_MEMORY = 0x0505;
+constexpr GLenum GL_RGB = 0x1907, GL_DEPTH_COMPONENT = 0x1902, GL_HALF_FLOAT = 0x140B;
+constexpr GLenum GL_UNSIGNED_INT_10F_11F_11F_REV = 0x8C3B, GL_TEXTURE_MAX_LEVEL = 0x813D;
+constexpr GLuint GL_INVALID_INDEX = 0xFFFFFFFFu;
 
 #if defined(_WIN32)
 #define INSGL_API APIENTRY
@@ -78,7 +81,6 @@ constexpr GLenum GL_NO_ERROR = 0, GL_OUT_OF_MEMORY = 0x0505;
     X(void, Disable, (GLenum))                                                                                    \
     X(void, Viewport, (GLint, GLint, GLsizei, GLsizei))                                                           \
     X(void, ClearColor, (GLfloat, GLfloat, GLfloat, GLfloat))                                                     \
-    X(void, ClearDepthf, (GLfloat))                                                                               \
     X(void, Clear, (GLbitfield))                                                                                  \
     X(void, ColorMask, (GLboolean, GLboolean, GLboolean, GLboolean))                                              \
     X(void, DepthMask, (GLboolean))                                                                               \
@@ -93,7 +95,7 @@ constexpr GLenum GL_NO_ERROR = 0, GL_OUT_OF_MEMORY = 0x0505;
     X(void, DeleteTextures, (GLsizei, const GLuint*))                                                             \
     X(void, BindTexture, (GLenum, GLuint))                                                                        \
     X(void, ActiveTexture, (GLenum))                                                                              \
-    X(void, TexStorage2D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))                                            \
+    X(void, TexImage2D, (GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void*))            \
     X(void, TexSubImage2D, (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void*))          \
     X(void, TexParameteri, (GLenum, GLenum, GLint))                                                               \
     X(void, GenSamplers, (GLsizei, GLuint*))                                                                      \
@@ -145,16 +147,24 @@ constexpr GLenum GL_NO_ERROR = 0, GL_OUT_OF_MEMORY = 0x0505;
     X(void, DrawArraysInstanced, (GLenum, GLint, GLsizei, GLsizei))                                               \
     X(void, DrawElements, (GLenum, GLsizei, GLenum, const void*))                                                 \
     X(void, DrawElementsInstanced, (GLenum, GLsizei, GLenum, const void*, GLsizei))                               \
-    X(void, DispatchCompute, (GLuint, GLuint, GLuint))                                                            \
-    X(void, MemoryBarrier, (GLbitfield))                                                                          \
-    X(void, BindImageTexture, (GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum))                          \
+    X(GLuint, GetUniformBlockIndex, (GLuint, const GLchar*))                                                       \
+    X(void, UniformBlockBinding, (GLuint, GLuint, GLuint))                                                        \
     X(GLsync, FenceSync, (GLenum, GLbitfield))                                                                    \
     X(GLenum, ClientWaitSync, (GLsync, GLbitfield, GLuint64))                                                     \
     X(void, DeleteSync, (GLsync))                                                                                 \
     X(void, GenQueries, (GLsizei, GLuint*))                                                                       \
     X(void, DeleteQueries, (GLsizei, const GLuint*))
 
+// Optional: absent on OpenGL 3.3 / ES 3.0 (compute, texture storage, float clear
+// depth) or extensions (timer queries, invalidation). Full mode requires the
+// compute ones (require_capabilities).
 #define INSGL_OPTIONAL(X)                                                                                          \
+    X(void, TexStorage2D, (GLenum, GLsizei, GLenum, GLsizei, GLsizei))                                            \
+    X(void, ClearDepthf, (GLfloat))                                                                               \
+    X(void, ClearDepth, (double))                                                                                 \
+    X(void, DispatchCompute, (GLuint, GLuint, GLuint))                                                            \
+    X(void, MemoryBarrier, (GLbitfield))                                                                          \
+    X(void, BindImageTexture, (GLuint, GLuint, GLint, GLboolean, GLint, GLenum, GLenum))                          \
     X(void, InvalidateFramebuffer, (GLenum, GLsizei, const GLenum*))                                              \
     X(void, QueryCounter, (GLuint, GLenum))                                                                       \
     X(void, GetQueryObjectui64v, (GLuint, GLenum, GLuint64*))
@@ -273,7 +283,9 @@ struct EglContext : GlContext {
         if (!fn) throw GpuError(std::string("libEGL lacks ") + name);
     }
 
-    EglContext(bool onscreen, void* nativeWindow, int width, int height) {
+    bool reduced = false;  // OpenGL 3.3 core / ES 3.0 instead of 4.3 / ES 3.1
+
+    EglContext(bool onscreen, void* nativeWindow, int width, int height, bool reducedLevel) : reduced(reducedLevel) {
 #if defined(__ANDROID__)
         egl = lib_open("libEGL.so");
 #else
@@ -319,8 +331,9 @@ struct EglContext : GlContext {
         dpy = GetDisplay(nativeDisplay);
         if (!dpy || !Initialize(dpy, nullptr, nullptr)) throw GpuError("eglInitialize failed");
 
-        // Desktop Linux: OpenGL 4.3 core first, then OpenGL ES 3.1 (ARM boards,
-        // drivers without desktop GL). Android: OpenGL ES 3.1 only.
+        // Desktop Linux: OpenGL 4.3 (or 3.3) core first, then OpenGL ES (ARM
+        // boards, drivers without desktop GL). Android: OpenGL ES only. The ES
+        // version is checked after creation (an ES 3 context is the highest 3.x).
         std::string errors;
 #if !defined(__ANDROID__)
         if (try_create(false, onscreen, window, errors)) return;
@@ -354,11 +367,11 @@ struct EglContext : GlContext {
             surfaceless = true;
         }
         const EGLint esAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 3, EGL_NONE};
-        const EGLint glAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 3,
+        const EGLint glAttrs[] = {EGL_CONTEXT_MAJOR_VERSION, reduced ? 3 : 4, EGL_CONTEXT_MINOR_VERSION, 3,
                                   EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
         ctx = CreateContext(dpy, config, nullptr, wantEs ? esAttrs : glAttrs);
         if (!ctx) {
-            errors += std::string(wantEs ? "[ES 3 context: " : "[GL 4.3 core context: ") + "EGL error 0x" +
+            errors += std::string(wantEs ? "[ES 3 context: " : (reduced ? "[GL 3.3 core context: " : "[GL 4.3 core context: ")) + "EGL error 0x" +
                       hex(GetError()) + "] ";
             return false;
         }
@@ -545,7 +558,7 @@ struct WglContext : GlContext {
         return DefWindowProcW(h, msg, wp, lp);
     }
 
-    WglContext(bool onscreen, int width, int height) {
+    WglContext(bool onscreen, int width, int height, bool reduced) {
         closed() = false;
         opengl = LoadLibraryW(L"opengl32.dll");
         if (!opengl) throw GpuError("opengl32.dll not found");
@@ -584,13 +597,13 @@ struct WglContext : GlContext {
         auto createAttribs = reinterpret_cast<CreateContextAttribsFn>(
             reinterpret_cast<void*>(wglGetProcAddress_("wglCreateContextAttribsARB")));
         if (createAttribs) {
-            const int attrs[] = {0x2091, 4, 0x2092, 3,      // WGL_CONTEXT_MAJOR/MINOR_VERSION_ARB
+            const int attrs[] = {0x2091, reduced ? 3 : 4, 0x2092, 3,  // WGL_CONTEXT_MAJOR/MINOR_VERSION_ARB
                                  0x9126, 0x1, 0};          // WGL_CONTEXT_PROFILE_MASK_ARB: core
             rc = createAttribs(hdc, nullptr, attrs);
         }
         wglMakeCurrent_(nullptr, nullptr);
         wglDeleteContext_(legacy);
-        if (!rc) throw GpuError("the OpenGL driver does not offer OpenGL 4.3");
+        if (!rc) throw GpuError(reduced ? "the OpenGL driver does not offer OpenGL 3.3" : "the OpenGL driver does not offer OpenGL 4.3");
         if (!wglMakeCurrent_(hdc, rc)) throw GpuError("wglMakeCurrent failed");
         if (onscreen) {
             auto swapInterval = reinterpret_cast<SwapIntervalFn>(
@@ -630,15 +643,15 @@ struct WglContext : GlContext {
 };
 #endif
 
-std::unique_ptr<GlContext> make_context(bool onscreen, void* nativeWindow, int width, int height) {
+std::unique_ptr<GlContext> make_context(bool onscreen, void* nativeWindow, int width, int height, bool reduced) {
     std::unique_ptr<GlContext> ctx;
 #if defined(_WIN32)
     (void)nativeWindow;
-    ctx = std::make_unique<WglContext>(onscreen, width, height);
+    ctx = std::make_unique<WglContext>(onscreen, width, height, reduced);
 #elif defined(__ANDROID__) || defined(__linux__)
-    ctx = std::make_unique<EglContext>(onscreen, nativeWindow, width, height);
+    ctx = std::make_unique<EglContext>(onscreen, nativeWindow, width, height, reduced);
 #else
-    (void)onscreen; (void)nativeWindow; (void)width; (void)height;
+    (void)onscreen; (void)nativeWindow; (void)width; (void)height; (void)reduced;
     throw GpuError("OpenGL is not supported on this platform");
 #endif
     load_functions(*ctx);
@@ -652,10 +665,30 @@ struct GlInfo {
     int major = 0, minor = 0;
     bool es = false;
     bool colorBufferFloat = false;  // RGBA16F / R11F_G11F_B10F render targets
+    bool colorBufferHalfFloat = false;  // RGBA16F render targets (ES 3.0 extension)
     bool borderClamp = false;
     bool timerQueries = false;
     int maxComputeInvocations = 0;
 };
+
+// True if a 4x4 texture of this format can be a complete colour attachment.
+bool renderable(GLenum format) {
+    GLuint tex = 0, fbo = 0;
+    gl.GenTextures(1, &tex);
+    gl.BindTexture(GL_TEXTURE_2D, tex);
+    GLenum fmt = GL_RGBA, type = GL_HALF_FLOAT;
+    if (format == GL_R11F_G11F_B10F) { fmt = GL_RGB; type = GL_UNSIGNED_INT_10F_11F_11F_REV; }
+    gl.TexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(format), 4, 4, 0, fmt, type, nullptr);
+    gl.GenFramebuffers(1, &fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER, fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    const bool ok = gl.GetError() == GL_NO_ERROR && gl.CheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+    gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
+    gl.DeleteFramebuffers(1, &fbo);
+    gl.DeleteTextures(1, &tex);
+    while (gl.GetError() != GL_NO_ERROR) {}
+    return ok;
+}
 
 GlInfo query_info(const GlContext& ctx) {
     GlInfo i;
@@ -677,6 +710,7 @@ GlInfo query_info(const GlContext& ctx) {
         if (!e) continue;
         const std::string ext(reinterpret_cast<const char*>(e));
         if (ext == "GL_EXT_color_buffer_float") i.colorBufferFloat = true;
+        if (ext == "GL_EXT_color_buffer_half_float") i.colorBufferHalfFloat = true;
         if (ext == "GL_EXT_texture_border_clamp" || ext == "GL_OES_texture_border_clamp") i.borderClamp = true;
         if (ext == "GL_EXT_disjoint_timer_query" || ext == "GL_ARB_timer_query") i.timerQueries = true;
     }
@@ -687,17 +721,33 @@ GlInfo query_info(const GlContext& ctx) {
     } else if (version >= 32) {
         i.colorBufferFloat = i.borderClamp = true;
     }
+    i.colorBufferHalfFloat = i.colorBufferHalfFloat || i.colorBufferFloat;
+    // Some ES 3.0 drivers render to float targets without listing the
+    // extensions: ask the driver instead of trusting the extension string.
+    if (i.es) {
+        if (!i.colorBufferFloat) i.colorBufferFloat = renderable(GL_R11F_G11F_B10F) && renderable(GL_RGBA16F);
+        if (!i.colorBufferHalfFloat) i.colorBufferHalfFloat = renderable(GL_RGBA16F);
+    }
     i.timerQueries = i.timerQueries && gl.QueryCounter && gl.GetQueryObjectui64v;
     gl.GetIntegerv(GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS, &i.maxComputeInvocations);
     while (gl.GetError() != GL_NO_ERROR) {}
     return i;
 }
 
-void require_capabilities(const GlInfo& i) {
+void require_capabilities(const GlInfo& i, bool reduced) {
     const int version = i.major * 10 + i.minor;
-    if (i.es && version < 31) throw GpuError("needs OpenGL ES 3.1 (driver offers " + i.version + ")");
-    if (!i.es && version < 43) throw GpuError("needs OpenGL 4.3 (driver offers " + i.version + ")");
+    if (reduced) {
+        if (i.es && version < 30) throw GpuError("needs OpenGL ES 3.0 (driver offers " + i.version + ")");
+        if (!i.es && version < 33) throw GpuError("needs OpenGL 3.3 (driver offers " + i.version + ")");
+        if (!i.colorBufferHalfFloat)
+            throw GpuError("the driver cannot render to half-float targets (GL_EXT_color_buffer_half_float)");
+        return;
+    }
+    if (i.es && version < 31) throw GpuError("needs OpenGL ES 3.1 (driver offers " + i.version + "); try OpenGL ES 3.0");
+    if (!i.es && version < 43) throw GpuError("needs OpenGL 4.3 (driver offers " + i.version + "); try OpenGL 3.3");
     if (!i.colorBufferFloat) throw GpuError("the driver cannot render to float targets (GL_EXT_color_buffer_float)");
+    if (!gl.DispatchCompute || !gl.MemoryBarrier || !gl.BindImageTexture || !gl.TexStorage2D || !gl.ClearDepthf)
+        throw GpuError("the driver lacks OpenGL 4.3 / ES 3.1 entry points");
     if (i.maxComputeInvocations < 256) throw GpuError("compute work groups of 256 are not supported");
 }
 

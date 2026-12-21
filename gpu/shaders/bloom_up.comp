@@ -2,7 +2,11 @@
 // Tent-filtered upsample of the smaller level, added into the current one.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;
-#ifdef GL_ES
+#if defined(INS_GL3)
+// OpenGL ES 3.0 / GL 3.3 run this as a fragment shader over dst with
+// additive blending (ONE, ONE), which adds the current value of dst.
+#define LOAD_DST(xy) vec4(0.0)
+#elif defined(GL_ES)
 // OpenGL ES allows only r32 formats for read-write images: read the current
 // level through a sampler bound to the same texture, write through the image.
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;

@@ -28,7 +28,9 @@ static_assert(kTestCount == INS_GPU_TEST_COUNT, "insomniac_gpu.h and gpu_shared.
 
 std::atomic<int> g_api{INS_GPU_API_VULKAN};
 
-const char* api_id(int api) { return api == INS_GPU_API_OPENGL ? "opengl" : "vulkan"; }
+const char* api_id(int api) {
+    return api == INS_GPU_API_OPENGL ? "opengl" : api == INS_GPU_API_GL3 ? "opengl3" : "vulkan";
+}
 
 char* dup(const std::string& s) {
     char* out = static_cast<char*>(std::malloc(s.size() + 1));
@@ -53,23 +55,35 @@ char* guarded(const char* test, F&& run) {
 extern "C" {
 
 void ins_gpu_set_api(int api) {
-    insgpu::g_api = api == INS_GPU_API_OPENGL ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN;
+    insgpu::g_api = (api == INS_GPU_API_OPENGL || api == INS_GPU_API_GL3) ? api : INS_GPU_API_VULKAN;
 }
 int ins_gpu_get_api(void) { return insgpu::g_api.load(); }
-const char* ins_gpu_api_name(int api) { return api == INS_GPU_API_OPENGL ? "OpenGL" : "Vulkan"; }
+const char* ins_gpu_api_name(int api) {
+#if defined(__ANDROID__)
+    return api == INS_GPU_API_OPENGL ? "OpenGL ES" : api == INS_GPU_API_GL3 ? "OpenGL ES 3.0" : "Vulkan";
+#else
+    return api == INS_GPU_API_OPENGL ? "OpenGL" : api == INS_GPU_API_GL3 ? "OpenGL 3.3" : "Vulkan";
+#endif
+}
+const char* ins_gpu_score_version(void) {
+    return insgpu::g_api == INS_GPU_API_GL3 ? INS_GPU_SCORE_VERSION "-GL3" : INS_GPU_SCORE_VERSION;
+}
 
 char* ins_gpu_get_info(void) {
     using namespace insgpu;
-    return guarded(nullptr, [] { return g_api == INS_GPU_API_OPENGL ? gl_get_info() : vk_get_info(); });
+    return guarded(nullptr, [] {
+        return g_api == INS_GPU_API_VULKAN ? vk_get_info() : gl_get_info(g_api == INS_GPU_API_GL3);
+    });
 }
 
 char* ins_gpu_run_scene(int device, int width, int height, int warmupMs, int durationMs, int onscreen,
                         void* nativeWindow, const char* dumpPath) {
     using namespace insgpu;
     return guarded("sakura", [&] {
-        return g_api == INS_GPU_API_OPENGL
-            ? gl_run_scene(device, width, height, warmupMs, durationMs, onscreen != 0, nativeWindow, dumpPath)
-            : vk_run_scene(device, width, height, warmupMs, durationMs, onscreen != 0, nativeWindow, dumpPath);
+        return g_api == INS_GPU_API_VULKAN
+            ? vk_run_scene(device, width, height, warmupMs, durationMs, onscreen != 0, nativeWindow, dumpPath)
+            : gl_run_scene(device, width, height, warmupMs, durationMs, onscreen != 0, nativeWindow, dumpPath,
+                           g_api == INS_GPU_API_GL3);
     });
 }
 
@@ -77,11 +91,11 @@ char* ins_gpu_run_test(int test, int device, int warmupMs, int durationMs) {
     using namespace insgpu;
     if (test < 0 || test >= INS_GPU_TEST_COUNT) return dup("{\"ok\":false,\"error\":\"unknown test\"}");
     return guarded(kGpuTests[test].id, [&] {
-        const bool gl = g_api == INS_GPU_API_OPENGL;
+        const bool gl = g_api != INS_GPU_API_VULKAN, reduced = g_api == INS_GPU_API_GL3;
         if (test == INS_GPU_TEST_COUNT - 1)
-            return gl ? gl_run_scene(device, 1920, 1080, warmupMs, durationMs, false, nullptr, nullptr)
+            return gl ? gl_run_scene(device, 1920, 1080, warmupMs, durationMs, false, nullptr, nullptr, reduced)
                       : vk_run_scene(device, 1920, 1080, warmupMs, durationMs, false, nullptr, nullptr);
-        return gl ? gl_run_synthetic(test, device, warmupMs, durationMs)
+        return gl ? gl_run_synthetic(test, device, warmupMs, durationMs, reduced)
                   : vk_run_synthetic(test, device, warmupMs, durationMs);
     });
 }

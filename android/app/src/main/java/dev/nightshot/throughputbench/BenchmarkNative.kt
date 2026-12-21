@@ -3,6 +3,8 @@ package dev.nightshot.throughputbench
 object BenchmarkNative {
     const val GPU_API_VULKAN = 0
     const val GPU_API_OPENGL = 1
+    /** OpenGL ES 3.0: no compute shaders, five tests, its own score version. */
+    const val GPU_API_GL3 = 2
 
     init { System.loadLibrary("throughputbench") }
 
@@ -39,6 +41,8 @@ object BenchmarkNative {
     /** Graphics API for every GPU call: [GPU_API_VULKAN] or [GPU_API_OPENGL] (OpenGL ES 3.1). */
     external fun setGpuApi(api: Int)
     external fun getGpuApi(): Int
+    /** Score version of GPU results on the selected API (GPU-0.2, GPU-0.2-GL3). */
+    external fun getGpuScoreVersion(): String
     external fun getGpuInfo(): String
     external fun getGpuProgress(): Int
     external fun cancelGpu()

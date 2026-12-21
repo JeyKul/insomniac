@@ -63,6 +63,7 @@ INS_JNI(jstring, runLatencyPoint)(JNIEnv* env, jobject, jint targetCpu, jlong by
 #ifdef __ANDROID__  // host tests compile this file without the GPU library
 INS_JNI(void, setGpuApi)(JNIEnv*, jobject, jint api) { ins_gpu_set_api(api); }
 INS_JNI(jint, getGpuApi)(JNIEnv*, jobject) { return ins_gpu_get_api(); }
+INS_JNI(jstring, getGpuScoreVersion)(JNIEnv* env, jobject) { return env->NewStringUTF(ins_gpu_score_version()); }
 INS_JNI(jstring, getGpuInfo)(JNIEnv* env, jobject) { return take(env, ins_gpu_get_info()); }
 INS_JNI(jint, getGpuProgress)(JNIEnv*, jobject) { return ins_gpu_get_progress(); }
 INS_JNI(void, cancelGpu)(JNIEnv*, jobject) { ins_gpu_cancel(); }

@@ -64,7 +64,7 @@ struct GpuChoice {
 
 inline std::vector<GpuChoice> gpu_choices() {
     std::vector<GpuChoice> out;
-    for (int api : {INS_GPU_API_VULKAN, INS_GPU_API_OPENGL}) {
+    for (int api : {INS_GPU_API_VULKAN, INS_GPU_API_OPENGL, INS_GPU_API_GL3}) {
         ins_gpu_set_api(api);
         const GpuInfo info = gpu_info();
         for (const auto& d : info.devices) {
@@ -179,6 +179,11 @@ inline GpuSuiteResult run_gpu_suite(int device, GpuSuiteSink& sink) {
         weightDone += weight(t);
         sink.raw(r.text);
         if (r.str("error") == "cancelled") { result.cancelled = true; return result; }
+        if (r.flag("unsupported")) {
+            // ES 3.0 / GL 3.3 have no compute shaders: not run, not scored.
+            sink.row(t, 0.0, 0.0, false, "not supported on " + std::string(ins_gpu_api_name(ins_gpu_get_api())));
+            continue;
+        }
         const bool ok = r.flag("ok");
         const double tp = r.num("throughput", 0.0);
         const double s = ok ? ins_gpu_score(t, tp) : 0.0;

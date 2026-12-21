@@ -68,7 +68,8 @@ void usage() {
         "  --result <file>      write a result file for the Telegram bot (run, gpu-suite)\n"
         "  -q, --quiet\n\n"
         "gpu options:\n"
-        "  --api <vulkan|opengl> graphics API (default vulkan; opengl = GL 4.3 / GLES 3.1)\n"
+        "  --api <vulkan|opengl|gl3> graphics API (default vulkan; opengl = GL 4.3 / GLES 3.1;\n"
+        "                       gl3 = GL 3.3 / GLES 3.0, five tests, separate score version)\n"
         "  --device <n>         GPU index from gpu-info (default: discrete GPU first)\n"
         "  --onscreen           present to a window (not comparable; default offscreen)\n"
         "  --res <WxH>          render resolution (default 1920x1080, used for scores)\n"
@@ -209,6 +210,7 @@ int main(int argc, char** argv) {
         else if (a == "--api") {
             const std::string api = next();
             if (api == "opengl" || api == "gl") g.api = 1;
+            else if (api == "gl3" || api == "opengl3" || api == "gles3") g.api = 2;
             else if (api == "vulkan" || api == "vk") g.api = 0;
             else { usage(); return 2; }
         }
@@ -236,7 +238,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifdef INS_HAVE_GPU
-    ins_gpu_set_api(g.api == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
+    ins_gpu_set_api(g.api == 2 ? INS_GPU_API_GL3 : g.api == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
     if (command == "gpu-info") {
         Json r(ins_gpu_get_info());
         std::printf("%s\n", r.text.c_str());
@@ -253,13 +255,17 @@ int main(int argc, char** argv) {
         insfe::ResultFile result;
         result.kind = "gpu";
         result.frontend = "cli";
-        result.scoreVersion = INS_GPU_SCORE_VERSION;
-        result.api = ins_gpu_get_api() == INS_GPU_API_OPENGL ? "opengl" : "vulkan";
+        result.scoreVersion = ins_gpu_score_version();
+        result.api = ins_gpu_get_api() == INS_GPU_API_OPENGL ? "opengl" : ins_gpu_get_api() == INS_GPU_API_GL3 ? "opengl3" : "vulkan";
         for (int t = 0; t < INS_GPU_TEST_COUNT; ++t) {
             const bool scene = t == INS_GPU_TEST_COUNT - 1;
             if (t) sleep_ms(3000);  // same rests as the GUIs
             Json r(ins_gpu_run_test(t, g.device, scene ? 2000 : 1000, scene ? 10000 : 3000));
             if (!o.quiet) std::fprintf(stderr, "%s\n", r.text.c_str());
+            if (r.flag("unsupported")) {  // not part of this API level's score
+                std::printf("%-16s %12s %-15s not supported on %s\n", ins_gpu_test_name(t), "-", "", ins_gpu_api_name(ins_gpu_get_api()));
+                continue;
+            }
             const double tp = r.num("throughput", 0.0);
             const double score = r.flag("ok") ? ins_gpu_score(t, tp) : 0.0;
             scores.push_back(score);
@@ -269,7 +275,7 @@ int main(int argc, char** argv) {
                         r.flag("ok") ? "" : ("  FAILED: " + r.str("error")).c_str());
             std::fflush(stdout);
         }
-        std::printf("GPU score %.0f (%s, %s)\n", insfe::geomean(scores), INS_GPU_SCORE_VERSION,
+        std::printf("GPU score %.0f (%s, %s)\n", insfe::geomean(scores), ins_gpu_score_version(),
                     ins_gpu_api_name(ins_gpu_get_api()));
         if (o.resultPath) {
             result.scores = {{"gpu", insfe::geomean(scores)}};

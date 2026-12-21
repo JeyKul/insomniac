@@ -54,6 +54,24 @@ void check_gl(const char* what) {
     throw GpuError(buf);
 }
 
+// One shader in every dialect: ES 3.10 / GL 4.30 (full) and ES 3.00 / GL 3.30
+// (reduced, with the uniform bindings applied after linking).
+struct ShaderSrc {
+    const char* es;
+    const char* core;
+    const char* es3;
+    const char* core3;
+    const GlBinding* bind;
+};
+#define SRC(n) ShaderSrc{gl_##n##_es, gl_##n##_core, gl3_##n##_es, gl3_##n##_core, gl3_##n##_bind}
+#define SRC_FULL(n) ShaderSrc{gl_##n##_es, gl_##n##_core, nullptr, nullptr, nullptr}
+#define SRC_GL3(n) ShaderSrc{nullptr, nullptr, gl3_##n##_es, gl3_##n##_core, gl3_##n##_bind}
+
+void clear_depth_one() {
+    if (gl.ClearDepthf) gl.ClearDepthf(1.f);
+    else gl.ClearDepth(1.0);
+}
+
 // Owns every GL object a test or the renderer creates.
 class GlObjects {
 public:
@@ -68,6 +86,13 @@ public:
     }
 
     bool es = false;
+    bool reduced = false;  // OpenGL ES 3.0 / GL 3.3
+
+    const char* pick(const ShaderSrc& s, const char* name) const {
+        const char* text = reduced ? (es ? s.es3 : s.core3) : (es ? s.es : s.core);
+        if (!text) throw GpuError(std::string("shader ") + name + " is not available at this OpenGL level");
+        return text;
+    }
 
     GLuint shader(GLenum type, const char* src, const char* name) {
         const GLuint s = gl.CreateShader(type);
@@ -82,11 +107,11 @@ public:
         }
         return s;
     }
-    GLuint program(std::initializer_list<std::pair<GLenum, const char*>> stages, const char* name) {
+    GLuint program(std::initializer_list<std::pair<GLenum, ShaderSrc>> stages, const char* name) {
         const GLuint p = gl.CreateProgram();
         std::vector<GLuint> shaders;
         for (const auto& st : stages) {
-            const GLuint s = shader(st.first, st.second, name);
+            const GLuint s = shader(st.first, pick(st.second, name), name);
             gl.AttachShader(p, s);
             shaders.push_back(s);
         }
@@ -100,19 +125,39 @@ public:
             throw GpuError(std::string("program ") + name + " does not link: " + log);
         }
         programs_.push_back(p);
+        // GLSL ES 3.00 / 3.30 have no binding qualifiers: set them now.
+        if (reduced) {
+            for (const auto& st : stages) {
+                for (const GlBinding* b = st.second.bind; b && b->name; ++b) {
+                    if (b->block) {
+                        const GLuint index = gl.GetUniformBlockIndex(p, b->name);
+                        if (index != GL_INVALID_INDEX) gl.UniformBlockBinding(p, index, static_cast<GLuint>(b->binding));
+                    } else {
+                        const GLint loc = gl.GetUniformLocation(p, b->name);
+                        if (loc >= 0) {
+                            gl.UseProgram(p);
+                            gl.Uniform1i(loc, b->binding);
+                        }
+                    }
+                }
+            }
+            gl.UseProgram(0);
+        }
         return p;
     }
-    GLuint graphics(const char* vsEs, const char* vsCore, const char* fsEs, const char* fsCore, const char* name) {
-        return program({{GL_VERTEX_SHADER, es ? vsEs : vsCore}, {GL_FRAGMENT_SHADER, es ? fsEs : fsCore}}, name);
+    GLuint graphics(const ShaderSrc& vs, const ShaderSrc& fs, const char* name) {
+        return program({{GL_VERTEX_SHADER, vs}, {GL_FRAGMENT_SHADER, fs}}, name);
     }
     // Depth-only passes: OpenGL ES needs a fragment shader in every program.
-    GLuint depth_only(const char* vsEs, const char* vsCore, const char* name) {
-        static const char kEmptyEs[] = "#version 310 es\nprecision highp float;\nvoid main() {}\n";
-        static const char kEmptyCore[] = "#version 430 core\nvoid main() {}\n";
-        return graphics(vsEs, vsCore, kEmptyEs, kEmptyCore, name);
+    GLuint depth_only(const ShaderSrc& vs, const char* name) {
+        static const ShaderSrc kEmpty{"#version 310 es\nprecision highp float;\nvoid main() {}\n",
+                                      "#version 430 core\nvoid main() {}\n",
+                                      "#version 300 es\nprecision highp float;\nvoid main() {}\n",
+                                      "#version 330 core\nvoid main() {}\n", nullptr};
+        return graphics(vs, kEmpty, name);
     }
-    GLuint compute(const char* csEs, const char* csCore, const char* name) {
-        return program({{GL_COMPUTE_SHADER, es ? csEs : csCore}}, name);
+    GLuint compute(const ShaderSrc& cs, const char* name) {
+        return program({{GL_COMPUTE_SHADER, cs}}, name);
     }
 
     GLuint texture(uint32_t w, uint32_t h, GLenum format, uint32_t levels = 1) {
@@ -120,7 +165,21 @@ public:
         gl.GenTextures(1, &t);
         textures_.push_back(t);
         gl.BindTexture(GL_TEXTURE_2D, t);
-        gl.TexStorage2D(GL_TEXTURE_2D, static_cast<GLsizei>(levels), format, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+        if (gl.TexStorage2D) {
+            gl.TexStorage2D(GL_TEXTURE_2D, static_cast<GLsizei>(levels), format, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+        } else {
+            // OpenGL 3.3 without ARB_texture_storage: allocate every level.
+            GLenum fmt = GL_RGBA, type = GL_UNSIGNED_BYTE;
+            if (format == GL_RG8) fmt = GL_RG;
+            else if (format == GL_RGBA16F) type = GL_HALF_FLOAT;
+            else if (format == GL_R11F_G11F_B10F) { fmt = GL_RGB; type = GL_UNSIGNED_INT_10F_11F_11F_REV; }
+            else if (format == GL_DEPTH_COMPONENT32F) { fmt = GL_DEPTH_COMPONENT; type = GL_FLOAT; }
+            for (uint32_t m = 0; m < levels; ++m)
+                gl.TexImage2D(GL_TEXTURE_2D, static_cast<GLint>(m), static_cast<GLint>(format),
+                              static_cast<GLsizei>(std::max(1u, w >> m)), static_cast<GLsizei>(std::max(1u, h >> m)), 0, fmt,
+                              type, nullptr);
+            gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, static_cast<GLint>(levels) - 1);
+        }
         // Immutable textures with sampler objects: texture parameters are unused,
         // but core profiles require complete textures for image binding.
         gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, levels > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
@@ -190,7 +249,6 @@ private:
     std::vector<GLuint> programs_, textures_, samplers_, framebuffers_, buffers_, vaos_, queries_;
 };
 
-#define GLSRC(name) gl_##name##_es, gl_##name##_core
 
 // Fixed-function state of a Vulkan PipelineDesc (cull mode is always none).
 struct Raster {
@@ -230,7 +288,7 @@ void begin_pass(GLuint fbo, uint32_t w, uint32_t h, bool color, bool depth, floa
     gl.ColorMask(1, 1, 1, 1);
     gl.DepthMask(1);
     gl.ClearColor(0.f, 0.f, 0.f, clearAlpha);
-    gl.ClearDepthf(1.f);
+    clear_depth_one();
     gl.Clear((color ? GL_COLOR_BUFFER_BIT : 0) | (depth ? GL_DEPTH_BUFFER_BIT : 0));
 }
 
@@ -286,11 +344,19 @@ const PackedTexture& find_packed(const std::vector<PackedTexture>& pack, const c
     throw GpuError(std::string("texture pack is missing ") + name);
 }
 
+// Result labels: the reduced level runs five of the six tests and is scored
+// separately (it is never mixed with full results).
+const char* api_id(bool reduced) { return reduced ? "opengl3" : "opengl"; }
+std::string score_version(bool reduced) { return reduced ? std::string(INS_GPU_SCORE_VERSION) + "-GL3" : INS_GPU_SCORE_VERSION; }
+
 // ---------------------------------------------------------------- synthetic tests
 
 class GlSynthetic {
 public:
-    explicit GlSynthetic(bool es) { objects_.es = es; }
+    GlSynthetic(bool es, bool reduced) {
+        objects_.es = es;
+        objects_.reduced = reduced;
+    }
     virtual ~GlSynthetic() = default;
     virtual void record(uint32_t iterations, uint64_t first) = 0;
     double work = 0.0;
@@ -303,7 +369,7 @@ protected:
 // ---- Geometry: instanced meshes, vertex throughput (triangles/s)
 class GlGeometryTest : public GlSynthetic {
 public:
-    explicit GlGeometryTest(bool es) : GlSynthetic(es) {
+    GlGeometryTest(bool es, bool reduced) : GlSynthetic(es, reduced) {
         std::vector<float> verts;
         std::vector<uint32_t> idx;
         build_test_icosphere(verts, idx);
@@ -319,7 +385,7 @@ public:
         gl.BindVertexArray(0);
         fbo_ = objects_.framebuffer(objects_.texture(kTestWidth, kTestHeight, GL_RGBA8),
                                     objects_.texture(kTestWidth, kTestHeight, GL_DEPTH_COMPONENT32F));
-        program_ = objects_.graphics(GLSRC(t_geometry_vert), GLSRC(t_geometry_frag), "t_geometry");
+        program_ = objects_.graphics(SRC(t_geometry_vert), SRC(t_geometry_frag), "t_geometry");
         aspect_ = gl.GetUniformLocation(program_, "P.aspect");
         time_ = gl.GetUniformLocation(program_, "P.time");
         work = static_cast<double>(indexCount_ / 3) * kGeometryInstances;
@@ -348,7 +414,7 @@ private:
 // ---- Texture & fill: multi-texture sampling, blending, overdraw (texels/s)
 class GlTextureTest : public GlSynthetic {
 public:
-    explicit GlTextureTest(bool es, GLuint emptyVao) : GlSynthetic(es), vao_(emptyVao) {
+    GlTextureTest(bool es, bool reduced, GLuint emptyVao) : GlSynthetic(es, reduced), vao_(emptyVao) {
         const std::vector<PackedTexture> pack = load_texture_pack();
         for (int k = 0; k < 4; ++k) {
             const PackedTexture& t = find_packed(pack, kTextureTestMaps[k]);
@@ -358,7 +424,7 @@ public:
         fbo_ = objects_.framebuffer(objects_.texture(kTestWidth, kTestHeight, GL_RGBA8), 0);
         // Trilinear, no anisotropy (as the Vulkan sampler).
         sampler_ = objects_.sampler(GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_REPEAT);
-        program_ = objects_.graphics(GLSRC(fullscreen_vert), GLSRC(t_texfill_frag), "t_texfill");
+        program_ = objects_.graphics(SRC(fullscreen_vert), SRC(t_texfill_frag), "t_texfill");
         offset_ = gl.GetUniformLocation(program_, "P.offset");
         work = 4.0 * kTestWidth * kTestHeight;  // four filtered samples per pixel per layer
         detail = texture_detail();
@@ -391,9 +457,9 @@ private:
 // ---- Shader math: full-screen procedural raymarch, fp32 (pixels/s)
 class GlShaderMathTest : public GlSynthetic {
 public:
-    explicit GlShaderMathTest(bool es, GLuint emptyVao) : GlSynthetic(es), vao_(emptyVao) {
+    GlShaderMathTest(bool es, bool reduced, GLuint emptyVao) : GlSynthetic(es, reduced), vao_(emptyVao) {
         fbo_ = objects_.framebuffer(objects_.texture(kTestWidth, kTestHeight, GL_RGBA8), 0);
-        program_ = objects_.graphics(GLSRC(fullscreen_vert), GLSRC(t_raymarch_frag), "t_raymarch");
+        program_ = objects_.graphics(SRC(fullscreen_vert), SRC(t_raymarch_frag), "t_raymarch");
         resolution_ = gl.GetUniformLocation(program_, "P.resolution");
         time_ = gl.GetUniformLocation(program_, "P.time");
         work = static_cast<double>(kTestWidth) * kTestHeight;
@@ -421,7 +487,7 @@ private:
 // ---- Compute: N-body + parallel reduction (interactions/s)
 class GlComputeTest : public GlSynthetic {
 public:
-    explicit GlComputeTest(bool es) : GlSynthetic(es) {
+    GlComputeTest(bool es, bool reduced) : GlSynthetic(es, reduced) {
         std::vector<float> pos, vel;
         build_test_bodies(pos, vel);
         const size_t bytes = pos.size() * sizeof(float);
@@ -429,8 +495,8 @@ public:
         b_ = objects_.buffer(GL_SHADER_STORAGE_BUFFER, bytes, pos.data(), GL_DYNAMIC_DRAW);
         v_ = objects_.buffer(GL_SHADER_STORAGE_BUFFER, vel.size() * sizeof(float), vel.data(), GL_DYNAMIC_DRAW);
         e_ = objects_.buffer(GL_SHADER_STORAGE_BUFFER, (kBodies / 256) * sizeof(float), nullptr, GL_DYNAMIC_DRAW);
-        nbody_ = objects_.compute(GLSRC(t_nbody_comp), "t_nbody");
-        reduce_ = objects_.compute(GLSRC(t_reduce_comp), "t_reduce");
+        nbody_ = objects_.compute(SRC_FULL(t_nbody_comp), "t_nbody");
+        reduce_ = objects_.compute(SRC_FULL(t_reduce_comp), "t_reduce");
         count_ = gl.GetUniformLocation(nbody_, "P.count");
         dt_ = gl.GetUniformLocation(nbody_, "P.dt");
         work = static_cast<double>(kBodies) * kBodies;
@@ -464,13 +530,13 @@ private:
 // ---- Bandwidth: multi-pass blur on large render targets (bytes/s effective)
 class GlBandwidthTest : public GlSynthetic {
 public:
-    explicit GlBandwidthTest(bool es, GLuint emptyVao) : GlSynthetic(es), vao_(emptyVao) {
+    GlBandwidthTest(bool es, bool reduced, GLuint emptyVao) : GlSynthetic(es, reduced), vao_(emptyVao) {
         a_ = objects_.texture(kBlurWidth, kBlurHeight, GL_RGBA16F);
         b_ = objects_.texture(kBlurWidth, kBlurHeight, GL_RGBA16F);
         fbA_ = objects_.framebuffer(a_, 0);
         fbB_ = objects_.framebuffer(b_, 0);
         sampler_ = objects_.sampler(GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
-        program_ = objects_.graphics(GLSRC(fullscreen_vert), GLSRC(t_blur_frag), "t_blur");
+        program_ = objects_.graphics(SRC(fullscreen_vert), SRC(t_blur_frag), "t_blur");
         step_ = gl.GetUniformLocation(program_, "P.step");
         // Clear both targets once so the first pass samples defined data.
         for (GLuint fb : {fbA_, fbB_}) begin_pass(fb, kBlurWidth, kBlurHeight, true, false, 0.f);
@@ -498,13 +564,13 @@ private:
     GLint step_ = -1;
 };
 
-std::unique_ptr<GlSynthetic> make_gl_synthetic(int test, bool es, GLuint emptyVao) {
+std::unique_ptr<GlSynthetic> make_gl_synthetic(int test, bool es, bool reduced, GLuint emptyVao) {
     switch (test) {
-    case kTestGeometry: return std::unique_ptr<GlSynthetic>(new GlGeometryTest(es));
-    case kTestTexture: return std::unique_ptr<GlSynthetic>(new GlTextureTest(es, emptyVao));
-    case kTestShaderMath: return std::unique_ptr<GlSynthetic>(new GlShaderMathTest(es, emptyVao));
-    case kTestCompute: return std::unique_ptr<GlSynthetic>(new GlComputeTest(es));
-    case kTestBandwidth: return std::unique_ptr<GlSynthetic>(new GlBandwidthTest(es, emptyVao));
+    case kTestGeometry: return std::unique_ptr<GlSynthetic>(new GlGeometryTest(es, reduced));
+    case kTestTexture: return std::unique_ptr<GlSynthetic>(new GlTextureTest(es, reduced, emptyVao));
+    case kTestShaderMath: return std::unique_ptr<GlSynthetic>(new GlShaderMathTest(es, reduced, emptyVao));
+    case kTestCompute: return std::unique_ptr<GlSynthetic>(new GlComputeTest(es, reduced));
+    case kTestBandwidth: return std::unique_ptr<GlSynthetic>(new GlBandwidthTest(es, reduced, emptyVao));
     default: throw GpuError("unknown GPU test");
     }
 }
@@ -516,11 +582,14 @@ struct GlSession {
     GlObjects objects;
     GLuint emptyVao = 0;
 
-    GlSession(bool onscreen, void* nativeWindow, int width, int height) {
-        ctx = make_context(onscreen, nativeWindow, width, height);
+    bool reduced;
+
+    GlSession(bool onscreen, void* nativeWindow, int width, int height, bool reducedLevel) : reduced(reducedLevel) {
+        ctx = make_context(onscreen, nativeWindow, width, height, reduced);
         info = query_info(*ctx);
-        require_capabilities(info);
+        require_capabilities(info, reduced);
         objects.es = ctx->es;
+        objects.reduced = reduced;
         set_defaults();
         emptyVao = objects.vertex_array();
     }
@@ -529,13 +598,23 @@ struct GlSession {
     }
 };
 
-std::string run_gl_synthetic(int test, int warmupMs, int durationMs) {
+std::string run_gl_synthetic(int test, int warmupMs, int durationMs, bool reduced) {
     g_progress = 0;
     g_cancel = false;
     warmupMs = std::max(0, std::min(10000, warmupMs));
     durationMs = std::max(500, std::min(60000, durationMs));
-    GlSession session(false, nullptr, 64, 64);
-    std::unique_ptr<GlSynthetic> t = make_gl_synthetic(test, session.ctx->es, session.emptyVao);
+    GlSession session(false, nullptr, 64, 64, reduced);
+    if (reduced && test == kTestCompute) {
+        // The compute test is a compute-shader workload: there is nothing to run on ES 3.0 / GL 3.3.
+        g_progress = 1000;
+        std::ostringstream o;
+        o << "{\"ok\":false,\"unsupported\":true,\"test\":\"" << kGpuTests[test].id << "\",\"name\":\""
+          << kGpuTests[test].name << "\",\"unit\":\"" << kGpuTests[test].unit << "\",\"api\":\"" << api_id(true)
+          << "\",\"scoreVersion\":\"" << score_version(true) << "\",\"device\":" << gl_device_json(session.info)
+          << ",\"error\":\"compute shaders need OpenGL ES 3.1 / OpenGL 4.3\"}";
+        return o.str();
+    }
+    std::unique_ptr<GlSynthetic> t = make_gl_synthetic(test, session.ctx->es, reduced, session.emptyVao);
     gl.Finish();
     check_gl("test setup");
 
@@ -562,9 +641,9 @@ std::string run_gl_synthetic(int test, int warmupMs, int durationMs) {
     o.precision(3);
     o << "{\"ok\":" << ((!cancelled && timing.iterations > 0) ? "true" : "false")
       << ",\"test\":\"" << kGpuTests[test].id << "\",\"name\":\"" << kGpuTests[test].name << "\""
-      << ",\"unit\":\"" << kGpuTests[test].unit << "\",\"api\":\"opengl\""
+      << ",\"unit\":\"" << kGpuTests[test].unit << "\",\"api\":\"" << api_id(reduced) << "\""
       << ",\"glVersion\":\"" << json_escape(session.info.version) << "\""
-      << ",\"scoreVersion\":\"" << INS_GPU_SCORE_VERSION << "\""
+      << ",\"scoreVersion\":\"" << score_version(reduced) << "\""
       << ",\"throughput\":" << throughput << ",\"iterations\":" << timing.iterations << ",\"seconds\":" << timing.seconds
       << ",\"workPerIteration\":" << t->work << ",\"batch\":" << timing.batch
       << ",\"warmupMs\":" << warmupMs << ",\"durationMs\":" << durationMs
@@ -602,7 +681,7 @@ public:
     size_t blossom_count() const { return geo_.blossoms.size(); }
     size_t grass_count() const { return geo_.grass.size(); }
     size_t triangle_count() const { return (geo_.terrainIndices.size() + geo_.meshIndices.size()) / 3; }
-    const char* scene_color_format() const { return "B10G11R11"; }
+    const char* scene_color_format() const { return sceneColor_ == GL_R11F_G11F_B10F ? "B10G11R11" : "RGBA16F"; }
 
     // Render one frame of scene time `sceneFrame` into the offscreen target;
     // onscreen also shows it in the window (flipped blit: GL's default
@@ -730,6 +809,10 @@ private:
     ScenePrograms pShadowTerrain_, pShadowMesh_, pShadowBlossom_;
     ScenePrograms pTerrain_, pMesh_, pBlossom_, pBlossomDepth_, pBlossomLit_, pPetal_, pGrass_, pWater_, pSky_;
     GLuint pComposite_ = 0, pBloomDown_ = 0, pBloomUp_ = 0, pVolume_ = 0;
+    // Reduced level: the compute passes as full-screen fragment passes.
+    GLuint fbScatter_ = 0, fbBloom_[kBloomLevels] = {};
+    GLint volumeSize_ = -1, bloomDownSize_ = -1, bloomUpSize_ = -1;
+    GLenum sceneColor_ = GL_R11F_G11F_B10F;
     GLint compositeLoc_[7] = {};
     GLint prefilterLoc_ = -1;
     GLuint terrainVao_ = 0, meshVao_ = 0, blossomVao_ = 0, grassVao_ = 0;
@@ -737,7 +820,10 @@ private:
     void create_targets() {
         // Same formats as the Vulkan renderer's first choice on every GPU:
         // packed float scene colour, D32F depth, RGBA16F bloom and shafts.
-        const GLenum sceneColor = GL_R11F_G11F_B10F;
+        // ES 3.0 without GL_EXT_color_buffer_float renders the scene in RGBA16F,
+        // as Vulkan does on GPUs without packed float targets.
+        sceneColor_ = (!s_.info.es || s_.info.colorBufferFloat) ? GL_R11F_G11F_B10F : GL_RGBA16F;
+        const GLenum sceneColor = sceneColor_;
         shadow_ = o_.texture(kShadowSize, kShadowSize, GL_DEPTH_COMPONENT32F);
         // Pond reflection at quarter resolution: it is rippled and blurred anyway.
         reflColor_ = o_.texture(width_ / 4, height_ / 4, sceneColor);
@@ -758,6 +844,10 @@ private:
         fbReflection_ = o_.framebuffer(reflColor_, reflDepth_);
         fbMain_ = o_.framebuffer(hdrColor_, hdrDepth_);
         fbOffscreen_ = o_.framebuffer(offscreen_, 0);
+        if (s_.reduced) {
+            fbScatter_ = o_.framebuffer(scatter_, 0);
+            for (int i = 0; i < kBloomLevels; ++i) fbBloom_[i] = o_.framebuffer(bloom_[i], 0);
+        }
 
         linearSampler_ = o_.sampler(GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE);
         pointSampler_ = o_.sampler(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE);
@@ -785,25 +875,34 @@ private:
     }
 
     void create_programs() {
-        pTerrain_ = scene_program(o_.graphics(GLSRC(terrain_vert), GLSRC(terrain_frag), "terrain"));
-        pMesh_ = scene_program(o_.graphics(GLSRC(mesh_vert), GLSRC(mesh_frag), "mesh"));
-        pBlossom_ = scene_program(o_.graphics(GLSRC(blossom_vert), GLSRC(blossom_frag), "blossom"));
-        pBlossomDepth_ = scene_program(o_.graphics(GLSRC(blossom_vert), GLSRC(blossom_depth_frag), "blossom_depth"));
-        pBlossomLit_ = scene_program(o_.graphics(GLSRC(blossom_vert), GLSRC(blossom_lit_frag), "blossom_lit"));
-        pPetal_ = scene_program(o_.graphics(GLSRC(petal_vert), GLSRC(blossom_frag), "petal"));
-        pGrass_ = scene_program(o_.graphics(GLSRC(grass_vert), GLSRC(grass_frag), "grass"));
-        pWater_ = scene_program(o_.graphics(GLSRC(water_vert), GLSRC(water_frag), "water"));
-        pSky_ = scene_program(o_.graphics(GLSRC(fullscreen_vert), GLSRC(sky_frag), "sky"));
-        pShadowTerrain_ = scene_program(o_.depth_only(GLSRC(terrain_vert), "shadow_terrain"));
-        pShadowMesh_ = scene_program(o_.depth_only(GLSRC(mesh_vert), "shadow_mesh"));
-        pShadowBlossom_ = scene_program(o_.graphics(GLSRC(blossom_vert), GLSRC(blossom_shadow_frag), "shadow_blossom"));
-        pComposite_ = o_.graphics(GLSRC(fullscreen_vert), GLSRC(composite_frag), "composite");
+        pTerrain_ = scene_program(o_.graphics(SRC(terrain_vert), SRC(terrain_frag), "terrain"));
+        pMesh_ = scene_program(o_.graphics(SRC(mesh_vert), SRC(mesh_frag), "mesh"));
+        pBlossom_ = scene_program(o_.graphics(SRC(blossom_vert), SRC(blossom_frag), "blossom"));
+        pBlossomDepth_ = scene_program(o_.graphics(SRC(blossom_vert), SRC(blossom_depth_frag), "blossom_depth"));
+        pBlossomLit_ = scene_program(o_.graphics(SRC(blossom_vert), SRC(blossom_lit_frag), "blossom_lit"));
+        pPetal_ = scene_program(o_.graphics(SRC(petal_vert), SRC(blossom_frag), "petal"));
+        pGrass_ = scene_program(o_.graphics(SRC(grass_vert), SRC(grass_frag), "grass"));
+        pWater_ = scene_program(o_.graphics(SRC(water_vert), SRC(water_frag), "water"));
+        pSky_ = scene_program(o_.graphics(SRC(fullscreen_vert), SRC(sky_frag), "sky"));
+        pShadowTerrain_ = scene_program(o_.depth_only(SRC(terrain_vert), "shadow_terrain"));
+        pShadowMesh_ = scene_program(o_.depth_only(SRC(mesh_vert), "shadow_mesh"));
+        pShadowBlossom_ = scene_program(o_.graphics(SRC(blossom_vert), SRC(blossom_shadow_frag), "shadow_blossom"));
+        pComposite_ = o_.graphics(SRC(fullscreen_vert), SRC(composite_frag), "composite");
         const char* names[7] = {"P.encodeSrgb", "P.frame", "P.fps", "P.showFps", "P.targetWidth", "P.targetHeight", "P.rotation"};
         for (int i = 0; i < 7; ++i) compositeLoc_[i] = gl.GetUniformLocation(pComposite_, names[i]);
-        pBloomDown_ = o_.compute(GLSRC(bloom_down_comp), "bloom_down");
+        if (s_.reduced) {
+            pBloomDown_ = o_.graphics(SRC(fullscreen_vert), SRC_GL3(bloom_down_comp), "bloom_down");
+            pBloomUp_ = o_.graphics(SRC(fullscreen_vert), SRC_GL3(bloom_up_comp), "bloom_up");
+            pVolume_ = o_.graphics(SRC(fullscreen_vert), SRC_GL3(volumetric_comp), "volumetric");
+            volumeSize_ = gl.GetUniformLocation(pVolume_, "ins_targetSize");
+            bloomDownSize_ = gl.GetUniformLocation(pBloomDown_, "ins_targetSize");
+            bloomUpSize_ = gl.GetUniformLocation(pBloomUp_, "ins_targetSize");
+        } else {
+            pBloomDown_ = o_.compute(SRC_FULL(bloom_down_comp), "bloom_down");
+            pBloomUp_ = o_.compute(SRC_FULL(bloom_up_comp), "bloom_up");
+            pVolume_ = o_.compute(SRC_FULL(volumetric_comp), "volumetric");
+        }
         prefilterLoc_ = gl.GetUniformLocation(pBloomDown_, "P.prefilter");
-        pBloomUp_ = o_.compute(GLSRC(bloom_up_comp), "bloom_up");
-        pVolume_ = o_.compute(GLSRC(volumetric_comp), "volumetric");
     }
 
     void attrib(GLuint loc, GLint size, GLsizei stride, size_t offset, bool instanced) {
@@ -943,6 +1042,10 @@ private:
         draw_procedural(pSky_, 2, 0, sky, 3, 1);
         stamp(f, 3);
 
+        if (s_.reduced) {
+            record_post_fragment(f);
+            return;
+        }
         // 4. Sun shafts and bloom (compute).
         gl.UseProgram(pVolume_);
         gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, f.ubo[1]);
@@ -977,6 +1080,48 @@ private:
         stamp(f, 5);
     }
 
+    // ES 3.0 / GL 3.3: the same shaders as fragment passes, one fragment per
+    // output texel (what the compute dispatches cover). Bloom up adds onto the
+    // level with ONE/ONE blending instead of reading it back.
+    void record_post_fragment(Frame& f) {
+        Raster r;
+        r.depthTest = r.depthWrite = false;
+        gl.BindVertexArray(s_.emptyVao);
+
+        begin_pass(fbScatter_, width_ / 4, height_ / 4, true, false, 0.f);
+        apply(r);
+        gl.UseProgram(pVolume_);
+        gl.Uniform2f(volumeSize_, static_cast<float>(width_ / 4), static_cast<float>(height_ / 4));
+        gl.BindBufferBase(GL_UNIFORM_BUFFER, 0, f.ubo[1]);
+        bind_texture(1, shadow_, shadowSampler_);
+        bind_texture(2, hdrDepth_, pointSampler_);
+        gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        stamp(f, 4);
+
+        gl.UseProgram(pBloomDown_);
+        for (int i = 0; i < kBloomLevels; ++i) {
+            begin_pass(fbBloom_[i], bloomW_[i], bloomH_[i], true, false, 0.f);
+            apply(r);
+            gl.Uniform1i(prefilterLoc_, i == 0 ? 1 : 0);
+            gl.Uniform2f(bloomDownSize_, static_cast<float>(bloomW_[i]), static_cast<float>(bloomH_[i]));
+            bind_texture(0, i == 0 ? hdrColor_ : bloom_[i - 1], linearSampler_);
+            gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        Raster add = r;
+        add.additive = true;
+        gl.UseProgram(pBloomUp_);
+        for (int k = 0; k < kBloomLevels - 1; ++k) {
+            const int level = kBloomLevels - 2 - k;
+            gl.BindFramebuffer(GL_FRAMEBUFFER, fbBloom_[level]);  // keep its contents: no clear
+            gl.Viewport(0, 0, static_cast<GLsizei>(bloomW_[level]), static_cast<GLsizei>(bloomH_[level]));
+            apply(add);
+            gl.Uniform2f(bloomUpSize_, static_cast<float>(bloomW_[level]), static_cast<float>(bloomH_[level]));
+            bind_texture(0, bloom_[level + 1], linearSampler_);
+            gl.DrawArrays(GL_TRIANGLES, 0, 3);
+        }
+        stamp(f, 5);
+    }
+
     void record_composite(int frame, float overlayFps) {
         begin_pass(fbOffscreen_, width_, height_, true, false, 1.f);
         Raster r;
@@ -999,11 +1144,11 @@ private:
 };
 
 std::string run_gl_scene(int width, int height, int warmupMs, int durationMs, bool onscreen, void* native,
-                         const char* dumpPath) {
+                         const char* dumpPath, bool reduced) {
     g_progress = 0;
     g_cancel = false;
     clamp_scene_args(width, height, warmupMs, durationMs);
-    GlSession session(onscreen, native, width, height);
+    GlSession session(onscreen, native, width, height, reduced);
     std::string result;
     {
         GlSakuraRenderer renderer(session, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
@@ -1062,7 +1207,8 @@ std::string run_gl_scene(int width, int height, int warmupMs, int durationMs, bo
         o.setf(std::ios::fixed);
         o.precision(3);
         o << "{\"ok\":" << ((!closed && !cancelled && frames > 0) ? "true" : "false")
-          << ",\"test\":\"sakura\",\"api\":\"opengl\",\"scoreVersion\":\"" << INS_GPU_SCORE_VERSION << "\""
+          << ",\"test\":\"sakura\",\"api\":\"" << api_id(session.reduced) << "\",\"scoreVersion\":\""
+          << score_version(session.reduced) << "\""
           << ",\"glVersion\":\"" << json_escape(session.info.version) << "\""
           << ",\"mode\":\"" << (onscreen ? "onscreen" : "offscreen") << "\""
           << ",\"comparable\":" << (onscreen ? "false" : "true")
@@ -1086,25 +1232,26 @@ std::string run_gl_scene(int width, int height, int warmupMs, int durationMs, bo
 
 } // namespace
 
-std::string gl_get_info() {
-    GlSession session(false, nullptr, 64, 64);
+std::string gl_get_info(bool reduced) {
+    GlSession session(false, nullptr, 64, 64, reduced);
     const GlInfo& i = session.info;
     std::ostringstream o;
-    o << "{\"ok\":true,\"api\":\"opengl\",\"context\":\"" << (i.es ? "OpenGL ES" : "OpenGL core") << "\""
+    o << "{\"ok\":true,\"api\":\"" << api_id(reduced) << "\",\"context\":\"" << (i.es ? "OpenGL ES" : "OpenGL core") << "\""
+      << ",\"reduced\":" << (reduced ? "true" : "false")
       << ",\"platform\":\"" << session.ctx->platform() << "\""
       << ",\"glVersion\":\"" << json_escape(i.version) << "\",\"defaultDevice\":0,\"devices\":[" << gl_device_json(i) << "]}";
     return o.str();
 }
 
 std::string gl_run_scene(int device, int width, int height, int warmupMs, int durationMs, bool onscreen,
-                         void* nativeWindow, const char* dumpPath) {
+                         void* nativeWindow, const char* dumpPath, bool reduced) {
     (void)device;  // OpenGL runs on the device its context gets
-    return run_gl_scene(width, height, warmupMs, durationMs, onscreen, nativeWindow, dumpPath);
+    return run_gl_scene(width, height, warmupMs, durationMs, onscreen, nativeWindow, dumpPath, reduced);
 }
 
-std::string gl_run_synthetic(int test, int device, int warmupMs, int durationMs) {
+std::string gl_run_synthetic(int test, int device, int warmupMs, int durationMs, bool reduced) {
     (void)device;
-    return run_gl_synthetic(test, warmupMs, durationMs);
+    return run_gl_synthetic(test, warmupMs, durationMs, reduced);
 }
 
 } // namespace insgpu

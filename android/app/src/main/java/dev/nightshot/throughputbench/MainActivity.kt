@@ -44,7 +44,7 @@ class MainActivity : ComponentActivity() {
     private var cooldownSeconds by mutableIntStateOf(4)
     private var cpuRunModeIndex by mutableIntStateOf(0)
     private var memoryScopeSelection by mutableIntStateOf(0)
-    // GPU benchmark API: 0 Vulkan, 1 OpenGL ES (BenchmarkNative.GPU_API_*). Persisted.
+    // GPU benchmark API: 0 Vulkan, 1 OpenGL ES (3.1), 2 OpenGL ES 3.0 (BenchmarkNative.GPU_API_*). Persisted.
     private var gpuApi = BenchmarkNative.GPU_API_VULKAN
     private var memoryCpuSelection by mutableIntStateOf(0)
     private var memoryTestSelection by mutableIntStateOf(0)
@@ -317,7 +317,7 @@ class MainActivity : ComponentActivity() {
         gpuApi = getSharedPreferences("app_settings", MODE_PRIVATE)
             // Vulkan exists from Android 7; older phones start on OpenGL ES.
             .getInt("gpu_api", if (Build.VERSION.SDK_INT >= 24) BenchmarkNative.GPU_API_VULKAN else BenchmarkNative.GPU_API_OPENGL)
-            .coerceIn(0, 1)
+            .coerceIn(0, 2)
         scoreBuilderCpuId = getSharedPreferences("score_builder", MODE_PRIVATE).getInt("target_cpu", -1).takeIf { it >= 0 }
         scoreBuilderLastCompletedAtMs = scoreBuilderPreferences().getLong("last_completed_at_wall_ms", 0L)
         loadScoreBuilderBest()
@@ -895,23 +895,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun gpuApiName(api: Int = gpuApi) = if (api == BenchmarkNative.GPU_API_OPENGL) "OpenGL ES" else "Vulkan"
+    private fun gpuApiName(api: Int = gpuApi) = when (api) {
+        BenchmarkNative.GPU_API_OPENGL -> "OpenGL ES"
+        BenchmarkNative.GPU_API_GL3 -> "OpenGL ES 3.0"
+        else -> "Vulkan"
+    }
 
     private fun buildGpuHome() {
         addText("Six GPU tests · Vulkan or OpenGL ES", 20f)
         addText("Geometry, texture & fill, shader math, compute, memory bandwidth and the Sakura scene: a cherry tree in spring with grass, blossoms, falling petals, shadows, a reflecting pond, sun shafts and bloom. Everything renders offscreen, so the display and vsync do not limit the result. About a minute.", 13f)
-        addChoice("Graphics API", listOf("Vulkan", "OpenGL ES"), gpuApi) { picked ->
+        addChoice("Graphics API", listOf("Vulkan", "OpenGL ES", "OpenGL ES 3.0 · 5 tests"), gpuApi) { picked ->
             if (picked != gpuApi) {
                 gpuApi = picked
                 getSharedPreferences("app_settings", MODE_PRIVATE).edit().putInt("gpu_api", picked).apply()
                 buildHome(HomeSection.GPU)
             }
         }
-        addText("Both APIs run the same tests and shaders and are scored against the same reference, so their scores compare directly.", 12f)
+        addText(if (gpuApi == BenchmarkNative.GPU_API_GL3)
+            "For GPUs without OpenGL ES 3.1. Same tests and shaders, but no compute shaders: the compute test is skipped and the score (five tests) is listed separately."
+        else "Vulkan and OpenGL ES run the same tests and shaders and are scored against the same reference, so their scores compare directly.", 12f)
         BenchmarkNative.setGpuApi(gpuApi)
         val info = try { JSONObject(BenchmarkNative.getGpuInfo()) } catch (_: Exception) { JSONObject() }
         val devices = info.optJSONArray("devices")
         val device = devices?.optJSONObject(info.optInt("defaultDevice", 0))
+        val chosen = getSharedPreferences("app_settings", MODE_PRIVATE).contains("gpu_api")
+        if ((!info.optBoolean("ok", false) || device == null) && !chosen && gpuApi != BenchmarkNative.GPU_API_GL3) {
+            // Nothing picked yet and this API is missing: fall back to the next one
+            // (Vulkan -> OpenGL ES -> OpenGL ES 3.0) without saving the choice.
+            gpuApi = if (gpuApi == BenchmarkNative.GPU_API_VULKAN) BenchmarkNative.GPU_API_OPENGL else BenchmarkNative.GPU_API_GL3
+            buildHome(HomeSection.GPU)
+            return
+        }
         if (!info.optBoolean("ok", false) || device == null) {
             addText("${gpuApiName()} is not available on this device: ${info.optString("error", "no GPU found")}", 13f, warning = true)
             return
@@ -928,7 +942,8 @@ class MainActivity : ComponentActivity() {
         addText("Watch mode flies once through the Sakura scene on screen with a live fps counter. It is limited by the display and is not scored.", 12f)
     }
 
-    private class GpuRow(val name: String, val unit: String, val throughput: Double, val score: Double, val ok: Boolean, val error: String)
+    private class GpuRow(val name: String, val unit: String, val throughput: Double, val score: Double, val ok: Boolean, val error: String,
+                         val unsupported: Boolean = false)
 
     // Same sequence as the desktop front ends (frontend/insomniac_gpu_frontend.hpp).
     private fun startGpuBenchmark() {
@@ -987,7 +1002,8 @@ class MainActivity : ComponentActivity() {
                 if (device.isEmpty()) device = r.optJSONObject("device")?.optString("name") ?: ""
                 val ok = r.optBoolean("ok", false)
                 val tp = r.optDouble("throughput", 0.0)
-                rows += GpuRow(names[t], BenchmarkNative.getGpuTestUnit(t), tp, if (ok) BenchmarkNative.gpuScore(t, tp) else 0.0, ok, r.optString("error"))
+                rows += GpuRow(names[t], BenchmarkNative.getGpuTestUnit(t), tp, if (ok) BenchmarkNative.gpuScore(t, tp) else 0.0, ok,
+                    r.optString("error"), unsupported = r.optBoolean("unsupported", false))
             }
             running = false
             poller.interrupt()
@@ -1013,7 +1029,10 @@ class MainActivity : ComponentActivity() {
             addAction("Back", primary = true) { buildHome(HomeSection.GPU) }
             return
         }
-        val total = gpuGeomean(rows.map { it.score })
+        // Tests the API cannot run (compute on ES 3.0) are shown but not scored.
+        val scored = rows.filter { !it.unsupported }
+        val total = gpuGeomean(scored.map { it.score })
+        val scoreVersion = BenchmarkNative.getGpuScoreVersion()
         // Same score cards as the CPU results: one lane, tests grouped by what they stress.
         val groups = listOf("Graphics" to listOf(0, 1, 2), "Compute & memory" to listOf(3, 4), "Sakura scene" to listOf(5))
         val categories = groups.mapNotNull { (name, ids) ->
@@ -1021,12 +1040,16 @@ class MainActivity : ComponentActivity() {
             if (members.isEmpty()) return@mapNotNull null
             UiScoreCategory(
                 name = name,
-                score = gpuGeomean(members.map { it.score })?.let(::formatScore) ?: "—",
+                score = gpuGeomean(members.filter { !it.unsupported }.map { it.score })?.let(::formatScore) ?: "—",
                 workloads = members.map { row ->
                     UiWorkloadResult(
                         name = row.name,
                         score = if (row.ok && row.score > 0.0) formatScore(row.score) else "—",
-                        throughput = if (row.ok) formatGpuThroughput(row.throughput, row.unit) else "failed: ${row.error}",
+                        throughput = when {
+                            row.ok -> formatGpuThroughput(row.throughput, row.unit)
+                            row.unsupported -> "not supported on ${gpuApiName(api)}"
+                            else -> "failed: ${row.error}"
+                        },
                         valid = row.ok
                     )
                 }
@@ -1039,19 +1062,21 @@ class MainActivity : ComponentActivity() {
             categories = categories,
             subtitle = device
         )
-        val failed = rows.count { !it.ok }
+        val failed = scored.count { !it.ok }
         screenElements += UiElement.CpuResults(
             listOf(lane), scoreBuilder = false, developerOverride = false,
             notice = if (failed > 0) "$failed test(s) failed and the GPU score is incomplete." else null
         )
-        addText("1000 = Galaxy S24 Ultra on every test · score version GPU-0.2", 12f)
+        addText("1000 = Galaxy S24 Ultra on every test · score version $scoreVersion", 12f)
         if (total != null) addAction("Share result file", primary = true) {
             shareResult(ResultFile.Result(
                 kind = "gpu",
-                scoreVersion = "GPU-0.2",
-                api = if (api == BenchmarkNative.GPU_API_OPENGL) "opengl" else "vulkan",
+                scoreVersion = scoreVersion,
+                api = when (api) { BenchmarkNative.GPU_API_OPENGL -> "opengl"; BenchmarkNative.GPU_API_GL3 -> "opengl3"; else -> "vulkan" },
                 scores = listOf("gpu" to total),
-                tests = rows.mapIndexed { i, r -> ResultFile.Test("gpu", i, r.name, r.unit, r.throughput, r.score, r.ok) },
+                tests = rows.mapIndexedNotNull { i, r ->
+                    if (r.unsupported) null else ResultFile.Test("gpu", i, r.name, r.unit, r.throughput, r.score, r.ok)
+                },
                 settings = emptyList(),
                 gpuName = device
             ))

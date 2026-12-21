@@ -32,8 +32,8 @@ first `"payload":` key.
 | `createdAt` | UTC time the file was written, ISO 8601 |
 | `app` | `name`, `version`, `versionCode` (Android), `engine`, `platform` (`android`, `windows`, `linux`), `frontend` (`app`, `cli`, `gui`) |
 | `device` | `manufacturer`, `model`, `soc`, `cpu`, `cores`, `os`, `gpu` (whatever the platform reports; may be empty) |
-| `scoreVersion` | `TB-9.5-NOKIA8-SD835` (CPU) or `GPU-0.2` (GPU) |
-| `api` | GPU only: `vulkan` or `opengl` |
+| `scoreVersion` | `TB-9.5-NOKIA8-SD835` (CPU), `GPU-0.2` (GPU) or `GPU-0.2-GL3` (GPU on `opengl3`: five tests, no compute; listed separately) |
+| `api` | GPU only: `vulkan`, `opengl` (ES 3.1 / GL 4.3) or `opengl3` (ES 3.0 / GL 3.3) |
 | `scores` | CPU: `single`, `multi` (0 when that phase did not run). GPU: `gpu` |
 | `tests` | one entry per measured test: `phase` (`single`, `multi`, `gpu`), `id`, `name`, `unit`, `throughput` (units/s), `score`, `valid` |
 | `settings` | run settings, e.g. `cooldownSeconds` |
