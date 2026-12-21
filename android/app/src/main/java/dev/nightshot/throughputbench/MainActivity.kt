@@ -1011,19 +1011,92 @@ class MainActivity : ComponentActivity() {
             addAction("Back", primary = true) { buildHome(HomeSection.GPU) }
             return
         }
-        val scores = rows.map { it.score }
-        val total = if (scores.all { it > 0.0 }) kotlin.math.exp(scores.sumOf { kotlin.math.ln(it) } / scores.size) else 0.0
-        addText(if (total > 0.0) String.format(Locale.ROOT, "GPU score %.0f", total) else "GPU score: not calibrated", 28f)
-        addText("1000 = Galaxy S24 Ultra on every test", 12f)
-        addInfoLine("GPU", device)
-        addInfoLine("API", gpuApiName(api))
-        for (row in rows) {
-            val value = if (row.ok) formatGpuThroughput(row.throughput, row.unit) else "failed: ${row.error}"
-            addInfoLine(row.name, if (row.ok && row.score > 0.0) String.format(Locale.ROOT, "%s · %.0f", value, row.score) else value)
+        val total = gpuGeomean(rows.map { it.score })
+        // Same score cards as the CPU results: one lane, tests grouped by what they stress.
+        val groups = listOf("Graphics" to listOf(0, 1, 2), "Compute & memory" to listOf(3, 4), "Sakura scene" to listOf(5))
+        val categories = groups.mapNotNull { (name, ids) ->
+            val members = ids.mapNotNull { rows.getOrNull(it) }
+            if (members.isEmpty()) return@mapNotNull null
+            UiScoreCategory(
+                name = name,
+                score = gpuGeomean(members.map { it.score })?.let(::formatScore) ?: "—",
+                workloads = members.map { row ->
+                    UiWorkloadResult(
+                        name = row.name,
+                        score = if (row.ok && row.score > 0.0) formatScore(row.score) else "—",
+                        throughput = if (row.ok) formatGpuThroughput(row.throughput, row.unit) else "failed: ${row.error}",
+                        valid = row.ok
+                    )
+                }
+            )
         }
-        addInfoLine("Score version", "GPU-0.2")
-        addAction("Run again", primary = true) { startGpuBenchmark() }
+        val lane = UiScoreLane(
+            label = "GPU · ${gpuApiName(api)}",
+            isMulti = true,
+            score = total?.let(::formatScore) ?: "—",
+            categories = categories,
+            subtitle = device
+        )
+        val failed = rows.count { !it.ok }
+        screenElements += UiElement.CpuResults(
+            listOf(lane), scoreBuilder = false, developerOverride = false,
+            notice = if (failed > 0) "$failed test(s) failed and the GPU score is incomplete." else null
+        )
+        addText("1000 = Galaxy S24 Ultra on every test · score version GPU-0.2", 12f)
+        if (total != null) addAction("Share result file", primary = true) {
+            shareResult(ResultFile.Result(
+                kind = "gpu",
+                scoreVersion = "GPU-0.2",
+                api = if (api == BenchmarkNative.GPU_API_OPENGL) "opengl" else "vulkan",
+                scores = listOf("gpu" to total),
+                tests = rows.mapIndexed { i, r -> ResultFile.Test("gpu", i, r.name, r.unit, r.throughput, r.score, r.ok) },
+                settings = emptyList(),
+                gpuName = device
+            ))
+        }
+        addAction("Run again") { startGpuBenchmark() }
         addAction("Back") { buildHome(HomeSection.GPU) }
+    }
+
+    private fun gpuGeomean(scores: List<Double>): Double? =
+        if (scores.isNotEmpty() && scores.all { it > 0.0 }) kotlin.math.exp(scores.sumOf { kotlin.math.ln(it) } / scores.size) else null
+
+    // Build the result file off the UI thread (engine proof + key attestation), then open the share sheet.
+    private fun shareResult(result: ResultFile.Result) {
+        Toast.makeText(this, "Preparing the result file…", Toast.LENGTH_SHORT).show()
+        executor.execute {
+            val file = try { ResultFile.write(this, result) } catch (e: Exception) {
+                runOnUiThread { Toast.makeText(this, "Could not write the result file: ${e.message}", Toast.LENGTH_LONG).show() }
+                return@execute
+            }
+            runOnUiThread { ResultFile.share(this, file) }
+        }
+    }
+
+    private fun cpuResultFile(results: List<CpuResult>): ResultFile.Result? {
+        if (results.any { it.scoreVersion != Baseline.VERSION }) return null  // older scale: not comparable
+        val multi = results.filter { it.mode == "MULTI" }
+        val single = results.filter { it.mode == "SINGLE" }
+        val multiScore = if (multi.isNotEmpty()) cpuScore(multi) ?: return null else 0.0
+        val singleScore = if (single.isNotEmpty()) cpuScore(single) ?: return null else 0.0
+        return ResultFile.Result(
+            kind = "cpu",
+            scoreVersion = Baseline.VERSION,
+            api = null,
+            scores = listOf("single" to singleScore, "multi" to multiScore),
+            tests = (multi + single).map { r ->
+                ResultFile.Test(
+                    phase = if (r.isMulti) "multi" else "single",
+                    id = r.workloadId,
+                    name = r.name,
+                    unit = ResultFile.cpuUnit(r.workloadId),
+                    throughput = r.throughput,
+                    score = (r.storedScore ?: Baseline.score(this, r.workloadId, r.throughput)) ?: 0.0,
+                    valid = r.valid
+                )
+            },
+            settings = listOf("cooldownSeconds" to cooldownSeconds.toDouble())
+        )
     }
 
     private fun buildCpuHome() {
@@ -2322,7 +2395,10 @@ class MainActivity : ComponentActivity() {
                 initialTab = initialTab
             ) { tab -> showCpuResults(results, initialTab = tab) }
         }
-        addAction(if (isDeveloperOverride || isScoreBuilder) "Developer settings" else "CPU benchmark", primary = true) {
+        if (!isDeveloperOverride && !isScoreBuilder) {
+            cpuResultFile(results)?.let { file -> addAction("Share result file", primary = true) { shareResult(file) } }
+        }
+        addAction(if (isDeveloperOverride || isScoreBuilder) "Developer settings" else "CPU benchmark", primary = isDeveloperOverride || isScoreBuilder) {
             if (isDeveloperOverride || isScoreBuilder) showDeveloperSettings() else buildHome(HomeSection.CPU)
         }
         if (isScoreBuilder) {
