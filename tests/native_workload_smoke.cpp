@@ -1,3 +1,5 @@
+// Host smoke test for the native engine through the real Android JNI bridge.
+// Built and run by CTest (tests/CMakeLists.txt) on Linux hosts with a JDK.
 #include "../core/src/engine.cpp"
 #include "../android/app/src/main/cpp/jni_bridge.cpp"
 #include <iostream>
@@ -88,8 +90,35 @@ int main() {
         };
         uint8_t roundKeys[240], ciphertext[16];
         aes256_expand_key(key, roundKeys);
-        aes256_encrypt_block(plaintext, ciphertext, roundKeys);
+        aes256_encrypt_block_tables(aes_tables(), plaintext, ciphertext, roundKeys);
         require(std::memcmp(ciphertext, expected, 16) == 0, "AES-256 FIPS known-answer test failed");
+
+        // The same FIPS-197 vector through the CTR dispatcher (hardware AES
+        // when this CPU has it): the counter block is chosen to equal the
+        // FIPS plaintext, so encrypting zeros yields the expected ciphertext.
+        const int aesImpl = detect_aes_implementation();
+        {
+            const uint8_t zeros[16] = {0};
+            uint8_t keystream[16];
+            aes256_ctr_xor(aesImpl, roundKeys, 0x7766554433221100ULL, 0x8899aabbccddeeffULL,
+                           zeros, keystream, 1);
+            require(std::memcmp(keystream, expected, 16) == 0,
+                    "AES-256 CTR dispatcher failed the FIPS known-answer test");
+            // Hardware and software CTR must agree byte-for-byte, including
+            // multi-lane tails and a counter that wraps around 2^64.
+            std::vector<uint8_t> input(16U * 67U);
+            for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>(i * 131U + 7U);
+            for (size_t blocks : {1U, 3U, 4U, 7U, 8U, 9U, 16U, 17U, 67U}) {
+                for (uint64_t base : {0ULL, 0xFFFFFFFFFFFFFFFAULL}) {
+                    std::vector<uint8_t> sw(blocks * 16U), hw(blocks * 16U);
+                    aes256_ctr_xor_software(roundKeys, 0x1234ULL, base, input.data(), sw.data(), blocks);
+                    aes256_ctr_xor(aesImpl, roundKeys, 0x1234ULL, base, input.data(), hw.data(), blocks);
+                    require(sw == hw, "Hardware AES-256 CTR output differs from the software reference");
+                }
+            }
+        }
+        std::cout << "AES-256 CTR dispatcher (" << aes_implementation_name(aesImpl)
+                  << ") FIPS + software equivalence: PASS\n";
 
         // The CPU-list parser must preserve sparse IDs and ranges.
         const std::vector<int> parsed = parse_cpu_list("0-3,8,10-11");
@@ -216,11 +245,14 @@ int main() {
                 profile.find("\"executionCpuEnd\":" + std::to_string(probeCpu)) != std::string::npos,
                 "Core profile did not remain on the requested CPU");
 
-        std::vector<int> expectedCpuWorkers;
-        require(read_cpu_list_file("/sys/devices/system/cpu/possible", expectedCpuWorkers),
-                "Could not read possible CPUs for multi-core workload regression");
+        // 0.9.3b: multi-core runs target every *present* CPU (hot-unplugged
+        // CPUs included), falling back to 'possible' only when 'present' is
+        // unreadable.
+        const char* expectedSource = nullptr;
+        const std::vector<int> expectedCpuWorkers = benchmark_target_cpus(expectedSource);
+        require(!expectedCpuWorkers.empty(), "Could not read present CPUs for multi-core workload regression");
         const int workerCount = std::min<int>(2, static_cast<int>(schedulableCpus.size()));
-        const std::vector<int> expectedMemoryWorkers(schedulableCpus.begin(), schedulableCpus.begin() + workerCount);
+        const std::vector<int> expectedMemoryWorkers = expectedCpuWorkers;
         const std::string elapsedKey = "\"elapsedSeconds\":";
         std::cerr << "Starting full multi-core JNI regression" << std::endl;
         // The worker topology is workload-independent; one full multi-core
@@ -259,7 +291,10 @@ int main() {
                     cpuRun.find("\"threadsUsed\":" + std::to_string(expectedCpuWorkers.size())) != std::string::npos &&
                     cpuStart.size() == std::set<int>(cpuStart.begin(), cpuStart.end()).size() &&
                     cpuEnd.size() == std::set<int>(cpuEnd.begin(), cpuEnd.end()).size(),
-                    "Multi-core CPU benchmark did not create and pin one worker per possible CPU");
+                    "Multi-core CPU benchmark did not create and pin one worker per present CPU");
+            require(cpuRun.find("\"partial\":false") != std::string::npos &&
+                    cpuRun.find("\"coresExpected\":" + std::to_string(expectedCpuWorkers.size())) != std::string::npos,
+                    "Multi-core CPU benchmark reported a partial run on a host with every CPU online");
         }
 
         std::cerr << "Starting 10-workload single-core JNI regression" << std::endl;
@@ -392,7 +427,7 @@ int main() {
         const std::string memoryRun = invokeJni(
             [&](JNIEnv* env, jobject object) -> jstring {
                 return Java_dev_nightshot_throughputbench_BenchmarkNative_runMemoryWorkload(
-                    env, object, 3, workerCount, 250, -1, 65536);
+                    env, object, 3, workerCount, 250, -1, 65536, JNI_FALSE);
             });
         require(jsonTrue(memoryRun, "ok") && jsonTrue(memoryRun, "affinityApplied") &&
                 containsPositiveNumber(memoryRun, "throughputBytesPerSec"),
@@ -405,11 +440,58 @@ int main() {
                 memoryEnd.size() == std::set<int>(memoryEnd.begin(), memoryEnd.end()).size(),
                 "Memory benchmark JNI call did not preserve the exact requested worker placement");
 
+        // Cache sweep mode: private arrays per worker (same per-core footprint
+        // in single- and multi-core), 4 KiB minimum array.
+        const std::string cacheRun = invokeJni(
+            [&](JNIEnv* env, jobject object) -> jstring {
+                return Java_dev_nightshot_throughputbench_BenchmarkNative_runMemoryWorkload(
+                    env, object, 3, workerCount, 250, -1, 4096, JNI_TRUE);
+            });
+        require(jsonTrue(cacheRun, "ok") && jsonTrue(cacheRun, "perThreadArrays") &&
+                cacheRun.find("\"arrayBytes\":4096") != std::string::npos &&
+                cacheRun.find("\"totalWorkingSetBytes\":" +
+                              std::to_string(4096ULL * 3ULL * expectedMemoryWorkers.size())) != std::string::npos &&
+                containsPositiveNumber(cacheRun, "throughputBytesPerSec"),
+                "Per-thread cache memory run failed or reported the wrong working set");
+        const std::string singleMemoryRun = invokeJni(
+            [&](JNIEnv* env, jobject object) -> jstring {
+                return Java_dev_nightshot_throughputbench_BenchmarkNative_runMemoryWorkload(
+                    env, object, 3, 1, 250, singleTargetCpu, 16384, JNI_TRUE);
+            });
+        require(jsonTrue(singleMemoryRun, "ok") &&
+                singleMemoryRun.find("\"executionCpus\":[" + std::to_string(singleTargetCpu) + "]") != std::string::npos &&
+                singleMemoryRun.find("\"threadsUsed\":1") != std::string::npos,
+                "Single-core memory run did not stay on the selected CPU");
+
+        // Latency: dependent random pointer chase. A DRAM-sized chain must be
+        // clearly slower per load than an L1-sized chain.
+        const std::string latencySmall = invokeJni(
+            [&](JNIEnv* env, jobject object) -> jstring {
+                return Java_dev_nightshot_throughputbench_BenchmarkNative_runLatencyPoint(
+                    env, object, singleTargetCpu, 16384);
+            });
+        const std::string latencyLarge = invokeJni(
+            [&](JNIEnv* env, jobject object) -> jstring {
+                return Java_dev_nightshot_throughputbench_BenchmarkNative_runLatencyPoint(
+                    env, object, singleTargetCpu, 64LL * 1024LL * 1024LL);
+            });
+        auto latencyOf = [](const std::string& json) {
+            const std::string marker = "\"latencyNs\":";
+            const size_t at = json.find(marker);
+            return at == std::string::npos ? -1.0 : std::strtod(json.c_str() + at + marker.size(), nullptr);
+        };
+        const double smallNs = latencyOf(latencySmall);
+        const double largeNs = latencyOf(latencyLarge);
+        require(jsonTrue(latencySmall, "ok") && jsonTrue(latencyLarge, "ok") && smallNs > 0.0 &&
+                largeNs > smallNs * 3.0,
+                "Latency pointer chase failed or did not separate cache from DRAM");
+        std::cout << "Latency pointer chase: 16 KiB " << smallNs << " ns, 64 MiB " << largeNs << " ns: PASS\n";
+
         std::cout << "CPU inventory JNI: PASS\n";
         std::cout << "Expanded-affinity discovery regression: PASS\n";
         std::cout << "Memory info JNI: PASS\n";
         std::cout << "Core profile JNI: PASS " << profile << "\n";
-        std::cout << "Multi-core CPU workload JNI (one worker per possible CPU, independent of requested thread hint): PASS\n";
+        std::cout << "Multi-core CPU workload JNI (one worker per present CPU, independent of requested thread hint): PASS\n";
         std::cout << "Memory workload JNI: PASS " << memoryRun << "\n";
         std::cout << "AES-256 known-answer test: PASS\n";
         std::cout << "Compiler pipeline parse test: PASS (hash=" << compilerHash << ")\n";

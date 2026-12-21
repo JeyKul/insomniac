@@ -44,8 +44,13 @@ INS_JNI(jstring, profileAllPossibleCores)(JNIEnv* env, jobject, jint warmupMs, j
 }
 
 INS_JNI(jstring, runMemoryWorkload)(JNIEnv* env, jobject, jint kernel, jint threads, jint durationMs,
-                                   jint targetCpu, jlong arrayBytes) {
-    return take(env, ins_run_memory_workload(kernel, threads, durationMs, targetCpu, arrayBytes));
+                                   jint targetCpu, jlong arrayBytes, jboolean perThreadArrays) {
+    return take(env, ins_run_memory_workload(kernel, threads, durationMs, targetCpu, arrayBytes,
+                                             perThreadArrays == JNI_TRUE ? 1 : 0));
+}
+
+INS_JNI(jstring, runLatencyPoint)(JNIEnv* env, jobject, jint targetCpu, jlong bytes) {
+    return take(env, ins_run_latency_point(targetCpu, bytes));
 }
 
 #ifdef __ANDROID__  // host tests compile this file without the GPU library

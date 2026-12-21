@@ -1,5 +1,168 @@
 # Changelog
 
+## 0.9.7 on the shared engine — upstream 0.9.3b–0.9.7 merged into core/
+
+Upstream Insomniac-Android 0.9.7 (0.9.3b, 0.9.5, 0.9.5b, 0.9.5c, 0.9.7) merged
+into the cross-platform layout. Android, the desktop CLI and the Windows GUI run
+the same engine and score the same way.
+
+- Engine (`core/`): all upstream workload changes (bundled zlib with `Z_PREFIX`,
+  allocation-free route planning, batched network clock, per-thread checksum
+  sinks, T-table software AES, hardware AES-256 CTR via ARMv8 Crypto Extensions
+  or AES-NI). AES detection works on Linux/Android (HWCAP), Windows
+  (`IsProcessorFeaturePresent` / CPUID) and Apple Silicon.
+- Scoring: `TB-9.5-NOKIA8-SD835` references and the 0.9.5b section-weighted
+  overall score (Integer 48%, FP 48%, Crypto 4%) in the C API
+  (`ins_aggregate_score`), used by the CLI and the Windows GUI.
+- Hotplug, a combination of both implementations: upstream's placement model
+  (single-core lanes verified in 20 ms slices with re-pinning, cpuset-restricted
+  CPUs detected within 300 ms, light integer-spin wake load ramped one helper at
+  a time, multi-core runs on the pinned subset and re-pins moved workers) plus
+  this repo's adaptive multi-core activation window (ends immediately when every
+  CPU is pinned; otherwise waits at least 4 s, stops 1 s after the last CPU came
+  online, at most 8 s) and wake helpers widened to every online CPU.
+- Memory: cache sweep from 4 KiB per array with private arrays per worker,
+  batched STREAM clock reads, and the new pointer-chase latency sweep
+  (`ins_run_latency_point`), on every platform.
+- Android: upstream 0.9.7 app (leaderboard, Compare, keep-screen-on during the
+  prebench, placement diagnostics) plus this repo's dimming during runs. New
+  launcher icon: vector adaptive icon with a monochrome layer for Android 13+
+  themed icons; red on near-black when unthemed (`artwork/insomniac-icon.svg`).
+- Tests: `hotplug_sim.sh` now also simulates sysfs online state and cpuset
+  restriction; the root-only real-kernel simulator lives in
+  `tools/hotplug_vm_sim.cpp`.
+- versionCode 24 / versionName 0.9.7 for local builds (CI derives both from the tag).
+
+## 0.9.7 — local leaderboard and Compare
+
+- The CPU results screen has three tabs: Results (unchanged), Single Core and Multi Core. The Single Core and Multi Core tabs show a bar chart of reference devices (overall score only), sorted from lowest to highest, with the SoC in a small line under each name, and your run pinned on top and highlighted whatever its score.
+- Tap a bar to expand it: it shows the four category scores (Integer, FP, Crypto, Media) and, on reference devices, a Compare button.
+- Compare opens its own screen: overall score and each category, your device against the chosen device for the tab's mode, with the difference in percent (+25% = your score is 1.25x theirs), green for an advantage and red for a disadvantage. Back returns to the leaderboard tab.
+- Reference devices live in the bundled assets/leaderboard.json (works offline): Galaxy S3 (Exynos 4412), S5 (Snapdragon 801 MSM8974AC), Honor 9 Lite (Kirin 659), S6 Edge+ (Exynos 7420), Tab A7 2020 (Snapdragon 662), S7 Edge (Exynos 8890), Nokia 8 (Snapdragon 835), S8 (Exynos 8895), Note 9 (Exynos 9810), all at stock frequencies on 0.9.5c (scale TB-9.5).
+- Runs scored on an older scale, or lanes without a complete score, are shown with the leaderboard but not placed on it. The tabs also appear on saved CPU runs in Benchmark history.
+- Score Builder and developer single-core override screens are unchanged (no leaderboard tabs there).
+- versionCode 24 / versionName 0.9.7.
+
+## 0.9.5c — faster portable AES fallback
+
+- The software AES used on CPUs without AES instructions (ARMv7 such as Krait, Cortex-A7/A9/A15, ARMv8 cores without Crypto Extensions, 32-bit x86) is now a 32-bit T-table implementation (four 1 KiB tables built once at start-up) instead of byte-by-byte S-box and MixColumns. Plain 32-bit loads, shifts and XORs only: no NEON, works on every ARMv7 core.
+- Verified: FIPS-197 AES-256 known-answer vector, byte-identical CTR output against the previous implementation (5 counter bases, 64 KiB), on x86-64, ARMv7 and ARM64 (qemu). About 7x faster in the same harness (x86-64 37 -> 248 MB/s; qemu ARMv7 8.8 -> 72, ARM64 10.7 -> 75 MB/s).
+- ARMv8 Crypto Extensions and AES-NI devices are unaffected (same code path). The implementation label for fallback devices reads "Software (T-table)".
+- Scores below 10 now show one decimal (for example 3.4) instead of rounding to 0, 1 or 2. Stored values were never rounded.
+- AES scores from no-crypto devices on 0.9.5 / 0.9.5b are not comparable with 0.9.5c; the TB-9.5 baseline, workload formula and section weights are unchanged.
+- versionCode 23 / versionName 0.9.5c.
+
+## 0.9.5b — section-weighted overall score
+
+- Overall Single-Core and Multi-Core scores are a weighted geometric mean of three sections: Integer 48% (video encoding, route planning, network simulation, compression), Floating Point 48% (ray tracing, molecular dynamics, LBM, tensor, FEM) and Crypto 4% (AES-256 CTR). Each section is the plain geometric mean of its workloads. Video counts as integer: its kernel is integer SAD motion search and quantisation (SPEC CPU2017 also files x264 under Integer).
+- Replaces the flat AES-5% weighting of the first 0.9.5 build. A CPU without AES instructions (about 40x slower AES) loses about 14% overall instead of about 31% with ten equal weights.
+- Nokia 8 reference: Multi-Core 800 (every workload 800), Single-Core about 192.
+- Workload scores, the TB-9.5 references and the on-screen category lanes are unchanged. Runs saved before 0.9.5 keep their equal-weight overall score. Score Builder untouched.
+- versionCode 22 / versionName 0.9.5b.
+
+## 0.9.5 — Nokia 8 re-baseline (TB-9.5)
+
+- New baseline `TB-9.5-NOKIA8-SD835`: each workload's reference is the Nokia 8 Multi-Core throughput measured with 0.9.3b (hardware AES 10,573 MB/s, network 22.68 M events/s, route 17,796 solves/s, and so on). The Nokia 8 now scores exactly 800 on every Multi-Core workload and overall; its Single-Core aggregate computes to about 198 (194 with equal weights).
+- AES-256 CTR is normalised like every other workload: 10,573 MB/s Multi-Core = 800. CPUs without AES instructions get a low crypto score.
+- Workload formula unchanged (800 x throughput / reference).
+- Overall Single-Core and Multi-Core scores are now a weighted geometric mean: AES counts 5%, the other nine workloads 95% split equally (10.56% each), after Geekbench 5's 5% crypto weight. A CPU without AES instructions (about 40x slower AES) loses about 17% of its overall score instead of about 31% with equal weights. Category scores stay unweighted, so the Crypto category still shows the full gap.
+- Saved runs from older versions keep their stored scores and their equal-weight overall score (old scale, not comparable).
+- 0.9.3b-r2 fix included: the startup prebench again ramps every core with the profile kernels for the full 2.5 s before measuring (core classification), while pinning offline cores still uses the minimal load.
+- versionCode 21 / versionName 0.9.5.
+
+## 0.9.3b — corrective engine release (hotplug, OS independence, crypto, memory)
+
+Corrective fixes that work alongside the existing system. Scoring references
+(Nokia 8 SD835, `TB-8.1-NOKIA8-SD835`), the scoring formula, the ten workload
+kernels' algorithms, the Score Builder UI/flow/logic and Developer settings
+are unchanged. Scores recalibrate only where a workload now measures the CPU
+more faithfully (AES with crypto extensions, the bundled zlib, removed
+per-event clock reads and per-iteration allocations).
+
+**Hotplug and placement (mpdecision / msm_hotplug / core_ctl kernels)**
+- Single-core target is chosen once from the startup prebench, while every
+  CPU was activated and measured: strongest core, lowest CPU ID among cores
+  of the same tier within 5%. It is no longer re-picked after the multi-core
+  phase from whichever cores happen to be online, so an unplugged big core no
+  longer silently moves the test to a LITTLE core. The main screen shows the
+  target. Developer settings manual selection is unchanged. If no startup
+  profile exists the 0.9.0 rule is used as a fallback.
+- Pinning: an online CPU is pinned immediately with no load at all. Only an
+  offline CPU gets activation load: the pinning thread runs the lightest busy
+  loop (dependent integer multiplies, no SIMD/FP/memory traffic) between 10 ms
+  pin retries, and one helper thread is added every 150 ms only while the CPU
+  stays offline. Everything stops the moment the pin succeeds. No pin attempt
+  is ever made from an idle thread.
+- A CPU that is online but refused by the cpuset for 300 ms is reported as
+  `restricted` instead of being retried until timeout.
+- Single-core lanes are measured in 20 ms slices. A slice during which the
+  kernel moved the thread (hot-unplug, cpuset change) is discarded, the core
+  is re-pinned (woken if needed), re-warmed for 250 ms, and measurement
+  continues until the full verified duration is collected. The inter-test
+  cooldown is a plain sleep: no placement check, no abort. The suite fails a
+  lane only if the core cannot be brought back within the wake budget.
+- Multi-core targets every present CPU (`/sys/devices/system/cpu/present`;
+  `possible` only as fallback), activates them in parallel and ends the
+  activation as soon as all are pinned (usually a few ms instead of 0.9.0's
+  fixed 2.5 s; 2.5 s remains the ceiling). If some CPUs cannot be brought
+  online or are cpuset-restricted, the run proceeds on the pinned subset
+  instead of failing the whole workload; the result screen says how many
+  cores ran and which were unavailable/restricted. Workers that the kernel
+  moves mid-run are re-pinned at the next 20 ms slice and their work still
+  counts (`placementEvents` records how often).
+- The startup prebench and the multi-core memory test use the same
+  activation procedure (also with the light activation load).
+- The screen is kept on (`FLAG_KEEP_SCREEN_ON`) during every benchmark run
+  and the startup prebench, and released when nothing runs. Screen-off moved
+  the app out of the top-app cpuset and voided runs. This also applies while
+  a Score Builder measurement runs (no Score Builder code was changed).
+
+**OS independence and workload fidelity**
+- Workload 9 (compression) uses a bundled, unmodified zlib 1.3.1 built with
+  the app (`Z_PREFIX`, hidden symbols) instead of the device's system libz,
+  and reuses one deflate and one inflate stream with `deflateReset` /
+  `inflateReset`. Output is byte-identical to `compress2` at the same level.
+  `libz.so` is no longer a dependency of the native library.
+- Workload 1 (route planning): the graph is flattened to CSR once and all
+  solver buffers are preallocated and reused; no allocation per solve.
+  Results are identical to 0.9.0 for every tested seed.
+- Workload 8 (network): one clock read per 256-event batch instead of per
+  event (a system call on kernels without a vDSO clock for the process).
+- Workload 2 (AES-256 CTR): ARMv8 Cryptography Extensions (AESE/AESMC) on
+  arm64 and on ARMv8 CPUs running the 32-bit build, AES-NI on x86-64, and the
+  unchanged portable software AES elsewhere (ARMv7 Krait/Cortex-A15/A9, or
+  ARMv8 parts without the crypto unit). Selected at run time from
+  HWCAP/HWCAP2/CPUID. The pass is 64 KiB and the ciphertext is consumed with
+  a 64-bit fold instead of a byte-serial FNV hash. The result row shows the
+  implementation used.
+- Per-thread checksum sinks: workers accumulate into a private sink and
+  publish once at the end, instead of an atomic RMW on a shared global per
+  iteration.
+
+**Memory benchmark**
+- Cache sweep starts at 4 KiB per array (12 KiB working set, inside any L1D)
+  and doubles to 4 MiB per array (12 MiB). 0.9.0 started at 48 KiB.
+- Multi-core cache sweep gives every worker its own arrays, so the per-core
+  footprint matches the label (0.9.0 split one set of arrays between
+  threads). Labels show the working set per core.
+- New latency sweep: dependent random pointer chase, one load per 64-byte
+  line in a single random cycle, 4 KiB to 256 MiB (1/8 of RAM on small
+  devices) in 2^k and 1.5 x 2^k steps, best of three ~40 ms rounds per size.
+  Runs on the selected CPU, or the startup single-core target in multi mode.
+  Included in the full memory suite and selectable on its own.
+- Large-array STREAM tests now batch passes so the clock is read at most
+  every ~1 MiB of traffic. Memory records use engine tag `TB-6.3`.
+- Byte sizes such as 1.5 MiB are no longer rounded to "2 MiB".
+
+**Metadata**
+- versionCode 20 / versionName 0.9.3b. minSdk 24 (Android 7.0) and
+  targetSdk 28 are unchanged. Standard CPU records use `TB-9.3`, override
+  records `TB-9.3-OVERRIDE`; Score Builder records keep their existing tag.
+- New per-result fields: `tolerantPlacement`, `coresExpected`,
+  `placementEvents`, `repins`, `discardedSlices`, `unavailableCpus`,
+  `restrictedCpus`, `aesImplementation`, and `latencyNs` for memory. Older
+  history records load with the previous validity rules.
+
 ## 0.9.0 — first beta / interface and feature overhaul
 
 - Replaced the previous imperative screen presentation with a native Jetpack Compose and Material 3 UI. Added an Insomniac red/orange visual identity, light/dark themes, Android 12+ dynamic tonal surfaces and consistent Material-styled controls.

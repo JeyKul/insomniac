@@ -317,10 +317,16 @@ public:
         }
     }
 
+    // Per-instance result sink. Each worker owns its workload instance, so
+    // checksums are folded thread-locally and published once per run instead
+    // of bouncing one shared atomic cache line between cores.
+    uint64_t sink() const { return sink_; }
+
 private:
     static constexpr size_t kDatasetBytes = 256U * 1024U;
     int id_;
     uint64_t seed_;
+    uint64_t sink_ = 0;
     std::string compilerSource_;
     std::vector<uint8_t> input_;
     std::vector<uint8_t> decoded_;
@@ -391,7 +397,7 @@ private:
         while (Clock::now() < end) {
             const uint64_t result = compile_and_optimize_source(compilerSource_);
             if (result == 0) break;
-            g_sink.fetch_xor(result, std::memory_order_relaxed);
+            sink_ ^= result;
             sourceBytes += compilerSource_.size();
         }
         return sourceBytes;
@@ -410,7 +416,7 @@ private:
             const size_t check = static_cast<size_t>(seed_ % decoded_.size());
             if (unzipped != Z_OK || decodedBytes != input_.size() || decoded_[check] != input_[check])
                 break;
-            g_sink.fetch_xor(static_cast<uint64_t>(compressedBytes) ^ decodedBytes, std::memory_order_relaxed);
+            sink_ ^= static_cast<uint64_t>(compressedBytes) ^ decodedBytes;
             // Count source bytes once per complete encode/decode round trip.
             bytesProcessed += input_.size();
         }
@@ -440,7 +446,7 @@ private:
                 checksum ^= valueByte;
                 checksum *= 1099511628211ULL;
             }
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= checksum;
             bytesEncrypted += kDatasetBytes;
         }
         return bytesEncrypted;
@@ -472,7 +478,7 @@ private:
             for (float value : matrixC_) checksum += static_cast<double>(value);
             uint64_t checksumBits = 0;
             std::memcpy(&checksumBits, &checksum, sizeof(checksumBits));
-            g_sink.fetch_xor(checksumBits, std::memory_order_relaxed);
+            sink_ ^= checksumBits;
             flops += kFlopsPerGemm;
         }
         return flops;
@@ -509,7 +515,7 @@ private:
                 checksum ^= value;
                 checksum *= 1099511628211ULL;
             }
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= checksum;
             pixelsProcessed += PIXELS;
         }
         return pixelsProcessed;
@@ -547,32 +553,181 @@ void aes256_expand_key(const uint8_t key[32], uint8_t roundKeys[240]) {
     }
 }
 
-void aes256_encrypt_block(const uint8_t input[16], uint8_t output[16],
-                          const uint8_t roundKeys[240]) {
-    uint8_t state[16];
-    for (int i = 0; i < 16; ++i) state[i] = input[i] ^ roundKeys[i];
-    for (int round = 1; round <= 14; ++round) {
-        for (int i = 0; i < 16; ++i) state[i] = kAesSbox[state[i]];
-        uint8_t shifted[16];
-        for (int row = 0; row < 4; ++row)
-            for (int col = 0; col < 4; ++col)
-                shifted[col * 4 + row] = state[((col + row) & 3) * 4 + row];
-        std::memcpy(state, shifted, 16);
-        if (round != 14) {
-            for (int col = 0; col < 4; ++col) {
-                const int p = col * 4;
-                const uint8_t a = state[p], b = state[p + 1], c = state[p + 2], d = state[p + 3];
-                const uint8_t total = a ^ b ^ c ^ d;
-                state[p]     ^= total ^ aes_xtime(a ^ b);
-                state[p + 1] ^= total ^ aes_xtime(b ^ c);
-                state[p + 2] ^= total ^ aes_xtime(c ^ d);
-                state[p + 3] ^= total ^ aes_xtime(d ^ a);
-            }
+// Portable fallback for CPUs without AES instructions (ARMv7 such as Krait,
+// Cortex-A9/A15/A7, ARMv8 cores without the Crypto Extensions, 32-bit x86).
+// Classic 32-bit T-table AES: four 1 KiB tables built once from the S-box,
+// little-endian state columns, 16 table lookups per round. It needs only
+// 32-bit loads, shifts and XORs, so it runs on any ARMv7 core (no NEON, no
+// unaligned-access requirement: all byte <-> word moves go through memcpy).
+struct AesTables {
+    uint32_t te[4][256];
+    AesTables() {
+        for (int i = 0; i < 256; ++i) {
+            const uint32_t s = kAesSbox[i];
+            const uint32_t s2 = aes_xtime(static_cast<uint8_t>(s));
+            const uint32_t s3 = s2 ^ s;
+            // Column bytes for row 0..3: 02*s, 01*s, 01*s, 03*s (little-endian word).
+            const uint32_t t0 = s2 | (s << 8U) | (s << 16U) | (s3 << 24U);
+            te[0][i] = t0;
+            te[1][i] = (t0 << 8U) | (t0 >> 24U);
+            te[2][i] = (t0 << 16U) | (t0 >> 16U);
+            te[3][i] = (t0 << 24U) | (t0 >> 8U);
         }
-        const int keyOffset = round * 16;
-        for (int i = 0; i < 16; ++i) state[i] ^= roundKeys[keyOffset + i];
     }
-    std::memcpy(output, state, 16);
+};
+
+const AesTables& aes_tables() {
+    static const AesTables tables;
+    return tables;
+}
+
+inline uint32_t aes_load32(const uint8_t* p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;  // every supported target is little-endian
+}
+
+void aes256_encrypt_block_tables(const AesTables& t, const uint8_t input[16],
+                                 uint8_t output[16], const uint8_t roundKeys[240]) {
+    uint32_t s0 = aes_load32(input) ^ aes_load32(roundKeys);
+    uint32_t s1 = aes_load32(input + 4) ^ aes_load32(roundKeys + 4);
+    uint32_t s2 = aes_load32(input + 8) ^ aes_load32(roundKeys + 8);
+    uint32_t s3 = aes_load32(input + 12) ^ aes_load32(roundKeys + 12);
+    const uint32_t (*te)[256] = t.te;
+    for (int round = 1; round < 14; ++round) {
+        const uint8_t* rk = roundKeys + round * 16;
+        const uint32_t t0 = te[0][s0 & 0xffU] ^ te[1][(s1 >> 8U) & 0xffU] ^
+                            te[2][(s2 >> 16U) & 0xffU] ^ te[3][s3 >> 24U] ^ aes_load32(rk);
+        const uint32_t t1 = te[0][s1 & 0xffU] ^ te[1][(s2 >> 8U) & 0xffU] ^
+                            te[2][(s3 >> 16U) & 0xffU] ^ te[3][s0 >> 24U] ^ aes_load32(rk + 4);
+        const uint32_t t2 = te[0][s2 & 0xffU] ^ te[1][(s3 >> 8U) & 0xffU] ^
+                            te[2][(s0 >> 16U) & 0xffU] ^ te[3][s1 >> 24U] ^ aes_load32(rk + 8);
+        const uint32_t t3 = te[0][s3 & 0xffU] ^ te[1][(s0 >> 8U) & 0xffU] ^
+                            te[2][(s1 >> 16U) & 0xffU] ^ te[3][s2 >> 24U] ^ aes_load32(rk + 12);
+        s0 = t0; s1 = t1; s2 = t2; s3 = t3;
+    }
+    const uint8_t* rk = roundKeys + 14 * 16;
+    const uint32_t o0 = (static_cast<uint32_t>(kAesSbox[s0 & 0xffU]) |
+                         (static_cast<uint32_t>(kAesSbox[(s1 >> 8U) & 0xffU]) << 8U) |
+                         (static_cast<uint32_t>(kAesSbox[(s2 >> 16U) & 0xffU]) << 16U) |
+                         (static_cast<uint32_t>(kAesSbox[s3 >> 24U]) << 24U)) ^ aes_load32(rk);
+    const uint32_t o1 = (static_cast<uint32_t>(kAesSbox[s1 & 0xffU]) |
+                         (static_cast<uint32_t>(kAesSbox[(s2 >> 8U) & 0xffU]) << 8U) |
+                         (static_cast<uint32_t>(kAesSbox[(s3 >> 16U) & 0xffU]) << 16U) |
+                         (static_cast<uint32_t>(kAesSbox[s0 >> 24U]) << 24U)) ^ aes_load32(rk + 4);
+    const uint32_t o2 = (static_cast<uint32_t>(kAesSbox[s2 & 0xffU]) |
+                         (static_cast<uint32_t>(kAesSbox[(s3 >> 8U) & 0xffU]) << 8U) |
+                         (static_cast<uint32_t>(kAesSbox[(s0 >> 16U) & 0xffU]) << 16U) |
+                         (static_cast<uint32_t>(kAesSbox[s1 >> 24U]) << 24U)) ^ aes_load32(rk + 8);
+    const uint32_t o3 = (static_cast<uint32_t>(kAesSbox[s3 & 0xffU]) |
+                         (static_cast<uint32_t>(kAesSbox[(s0 >> 8U) & 0xffU]) << 8U) |
+                         (static_cast<uint32_t>(kAesSbox[(s1 >> 16U) & 0xffU]) << 16U) |
+                         (static_cast<uint32_t>(kAesSbox[s2 >> 24U]) << 24U)) ^ aes_load32(rk + 12);
+    std::memcpy(output, &o0, 4);
+    std::memcpy(output + 4, &o1, 4);
+    std::memcpy(output + 8, &o2, 4);
+    std::memcpy(output + 12, &o3, 4);
+}
+
+// ---------------------------------------------------------------------------
+// AES implementation selection for CPU suite workload 2 (AES-256 CTR).
+// ARMv8 CPUs with the Cryptography Extensions use AESE/AESMC, x86-64 CPUs with
+// AES-NI use AESENC, and everything else (ARMv7 such as Krait/Cortex-A15, or
+// ARMv8 parts shipped without the optional crypto unit) falls back to the
+// portable software implementation above, as Geekbench does.
+// ---------------------------------------------------------------------------
+// Test hook: -1 = automatic detection, 0 = force software.
+std::atomic<int> g_aesImplementationOverride{-1};
+
+// The CPU feature check is the only OS-specific part of the workloads:
+// Linux/Android read HWCAP, Windows asks the kernel (ARM64) or CPUID (x64),
+// and every Apple Silicon core has the AES instructions.
+int detect_aes_implementation_uncached() {
+#if defined(INSOMNIAC_HAVE_AES_HW)
+#  if defined(__aarch64__) || defined(_M_ARM64)
+#    if defined(__linux__)
+    constexpr unsigned long kHwcapAes = 1UL << 3;   // HWCAP_AES (arm64 uapi)
+    if ((getauxval(AT_HWCAP) & kHwcapAes) != 0) return insomniac::kAesArmv8CryptoExtensions;
+#    elif defined(_WIN32)
+    constexpr DWORD kArmV8Crypto = 30;               // PF_ARM_V8_CRYPTO_INSTRUCTIONS_AVAILABLE
+    if (IsProcessorFeaturePresent(kArmV8Crypto)) return insomniac::kAesArmv8CryptoExtensions;
+#    elif defined(__APPLE__)
+    return insomniac::kAesArmv8CryptoExtensions;
+#    endif
+#  elif defined(__arm__)
+#    if defined(__linux__)
+#      ifndef AT_HWCAP2
+#        define AT_HWCAP2 26
+#      endif
+    constexpr unsigned long kHwcap2Aes = 1UL << 0;  // HWCAP2_AES (arm uapi)
+    if ((getauxval(AT_HWCAP2) & kHwcap2Aes) != 0) return insomniac::kAesArmv8CryptoExtensions;
+#    endif
+#  elif defined(__x86_64__) || defined(_M_X64)
+#    if defined(_MSC_VER)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 1);
+    const unsigned int ecx = static_cast<unsigned int>(regs[2]), edx = static_cast<unsigned int>(regs[3]);
+    if ((ecx & (1U << 25)) != 0 && (ecx & (1U << 19)) != 0 && (edx & (1U << 26)) != 0)
+        return insomniac::kAesX86AesNi;
+#    else
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    // AES-NI plus SSE4.1 (the kernel is built with -msse4.1) and SSE2.
+    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & (1U << 25)) != 0 &&
+        (ecx & (1U << 19)) != 0 && (edx & (1U << 26)) != 0)
+        return insomniac::kAesX86AesNi;
+#    endif
+#  endif
+#endif
+    return insomniac::kAesSoftware;
+}
+
+int detect_aes_implementation() {
+    const int forced = g_aesImplementationOverride.load(std::memory_order_relaxed);
+    if (forced == insomniac::kAesSoftware) return insomniac::kAesSoftware;
+    static const int detected = detect_aes_implementation_uncached();
+    return detected;
+}
+
+const char* aes_implementation_name(int implementation) {
+    switch (implementation) {
+        case insomniac::kAesArmv8CryptoExtensions: return "ARMv8 Crypto Extensions";
+        case insomniac::kAesX86AesNi: return "AES-NI";
+        default: return "Software (T-table)";
+    }
+}
+
+// Portable T-table AES-256 CTR with the exact counter layout used by the
+// hardware kernels (aes_accel.h): nonce little-endian in bytes 0..7, counter
+// big-endian in bytes 8..15.
+void aes256_ctr_xor_software(const uint8_t roundKeys[240], uint64_t nonce, uint64_t counterBase,
+                             const uint8_t* in, uint8_t* out, size_t blocks) {
+    const AesTables& tables = aes_tables();
+    uint8_t counter[16];
+    uint8_t stream[16];
+    for (int i = 0; i < 8; ++i) counter[i] = static_cast<uint8_t>(nonce >> (i * 8));
+    for (size_t block = 0; block < blocks; ++block) {
+        uint64_t value = counterBase + block;
+        for (int i = 15; i >= 8; --i) {
+            counter[i] = static_cast<uint8_t>(value);
+            value >>= 8U;
+        }
+        aes256_encrypt_block_tables(tables, counter, stream, roundKeys);
+        const size_t offset = block * 16U;
+        for (size_t j = 0; j < 16; ++j) out[offset + j] = in[offset + j] ^ stream[j];
+    }
+}
+
+void aes256_ctr_xor(int implementation, const uint8_t roundKeys[240], uint64_t nonce,
+                    uint64_t counterBase, const uint8_t* in, uint8_t* out, size_t blocks) {
+#if defined(INSOMNIAC_HAVE_AES_HW)
+    if (implementation != insomniac::kAesSoftware) {
+        insomniac::aes256_ctr_xor_hw(roundKeys, nonce, counterBase, in, out, blocks);
+        return;
+    }
+#else
+    (void)implementation;
+#endif
+    aes256_ctr_xor_software(roundKeys, nonce, counterBase, in, out, blocks);
 }
 
 struct RouteEdge {
@@ -656,19 +811,47 @@ public:
         }
     }
 
+    CpuSuiteWorkload(const CpuSuiteWorkload&) = delete;
+    CpuSuiteWorkload& operator=(const CpuSuiteWorkload&) = delete;
+    ~CpuSuiteWorkload() {
+        if (deflaterReady_) deflateEnd(&deflater_);
+        if (inflaterReady_) inflateEnd(&inflater_);
+    }
+
+    // Per-instance result sink (see CoreProfileWorkload::sink()).
+    uint64_t sink() const { return sink_; }
+    int aesImplementation() const { return aesImplementation_; }
+
 private:
     int id_;
     uint64_t seed_;
+    uint64_t sink_ = 0;
     static constexpr int kVideoWidth = 320;
     static constexpr int kVideoHeight = 176;
     static constexpr int kVideoFrameCount = 3;
     std::vector<uint8_t> videoReference_;
     std::vector<uint8_t> videoFrames_;
 
-    std::vector<std::vector<RouteEdge>> routeBase_;
+    // The route graph is built as adjacency lists during preparation and then
+    // flattened into one CSR arc array. The timed solver resets capacities and
+    // reuses preallocated buffers, so it performs no heap allocation and the
+    // platform allocator (jemalloc/Scudo) is not part of the measurement.
+    std::vector<std::vector<RouteEdge>> routeBuild_;
+    std::vector<uint32_t> routeOffset_;
+    std::vector<RouteEdge> routeArcs_;       // capacity = initial capacity; reverse = global arc index
+    std::vector<int> routeCapacity_;
+    std::vector<long long> routePotential_;
+    std::vector<long long> routeDistance_;
+    std::vector<int> routePreviousNode_;
+    std::vector<uint32_t> routePreviousArc_;
+    std::vector<std::pair<long long, int>> routeHeap_;
     int routeDemand_ = 12;
 
-    static constexpr size_t kAesBytes = 1024U * 1024U;
+    // 64 KiB plaintext + 64 KiB ciphertext per worker stays cache-resident,
+    // so hardware AES measures the crypto unit rather than DRAM bandwidth
+    // when every core runs it at several GB/s.
+    static constexpr size_t kAesBytes = 64U * 1024U;
+    int aesImplementation_ = 0;
     std::array<uint8_t, 240> aesRoundKeys_{};
     std::vector<uint8_t> aesPlain_;
     std::vector<uint8_t> aesCipher_;
@@ -739,10 +922,19 @@ private:
     uint32_t networkScenarioIndex_ = 0;
 
     // 557.xz-inspired in-memory high-compression workload. The implementation
-    // uses portable zlib DEFLATE, not XZ/LZMA or SPEC source/data.
+    // uses DEFLATE from the zlib 1.3.1 copy bundled with the app (built with
+    // the app's own compiler flags), not the device's system libz, whose
+    // version, SIMD paths and build options differ between Android releases
+    // and vendor ROMs. One deflate and one inflate stream are created during
+    // preparation and reset per iteration, so the timed loop performs no
+    // allocation. Not XZ/LZMA and not SPEC source/data.
     std::vector<uint8_t> compressionInput_;
     std::vector<uint8_t> compressionOutput_;
     std::vector<uint8_t> compressionDecoded_;
+    z_stream deflater_{};
+    z_stream inflater_{};
+    bool deflaterReady_ = false;
+    bool inflaterReady_ = false;
 
     void prepareVideoFrames() {
         const size_t pixels = static_cast<size_t>(kVideoWidth) * kVideoHeight;
@@ -881,7 +1073,7 @@ private:
         while (Clock::now() < end) {
             for (int frame = 0; frame < kVideoFrameCount; ++frame) {
                 const uint8_t* source = videoFrames_.data() + static_cast<size_t>(frame) * pixels;
-                g_sink.fetch_xor(encodeVideoFrame(source, frameNumber++), std::memory_order_relaxed);
+                sink_ ^= encodeVideoFrame(source, frameNumber++);
                 encodedPixels += pixels;
             }
         }
@@ -889,15 +1081,15 @@ private:
     }
 
     void addRouteEdge(int from, int to, int capacity, int cost) {
-        RouteEdge forward{to, static_cast<int>(routeBase_[static_cast<size_t>(to)].size()), capacity, cost};
-        RouteEdge reverse{from, static_cast<int>(routeBase_[static_cast<size_t>(from)].size()), 0, -cost};
-        routeBase_[static_cast<size_t>(from)].push_back(forward);
-        routeBase_[static_cast<size_t>(to)].push_back(reverse);
+        RouteEdge forward{to, static_cast<int>(routeBuild_[static_cast<size_t>(to)].size()), capacity, cost};
+        RouteEdge reverse{from, static_cast<int>(routeBuild_[static_cast<size_t>(from)].size()), 0, -cost};
+        routeBuild_[static_cast<size_t>(from)].push_back(forward);
+        routeBuild_[static_cast<size_t>(to)].push_back(reverse);
     }
 
     void prepareRouteNetwork() {
         constexpr int nodes = 160;
-        routeBase_.resize(nodes);
+        routeBuild_.assign(nodes, {});
         for (int from = 0; from < nodes - 1; ++from) {
             const int baseCost = 2 + static_cast<int>((static_cast<uint64_t>(from) * 29U + seed_) % 23U);
             addRouteEdge(from, from + 1, 24, baseCost);
@@ -917,62 +1109,91 @@ private:
             addRouteEdge(from, to, 2 + static_cast<int>((from + seed_) % 5U),
                          3 + static_cast<int>((from * 7U + seed_) % 31U));
         }
+
+        // Flatten to CSR. Arc order inside each node is preserved exactly, so
+        // the solver visits arcs, breaks ties and augments identically to the
+        // 0.9.0 vector-of-vectors implementation.
+        routeOffset_.assign(static_cast<size_t>(nodes) + 1U, 0U);
+        for (int node = 0; node < nodes; ++node)
+            routeOffset_[static_cast<size_t>(node) + 1U] = routeOffset_[static_cast<size_t>(node)] +
+                static_cast<uint32_t>(routeBuild_[static_cast<size_t>(node)].size());
+        routeArcs_.resize(routeOffset_.back());
+        for (int node = 0; node < nodes; ++node) {
+            const auto& edges = routeBuild_[static_cast<size_t>(node)];
+            for (size_t local = 0; local < edges.size(); ++local) {
+                RouteEdge arc = edges[local];
+                arc.reverse = static_cast<int>(routeOffset_[static_cast<size_t>(arc.to)]) + arc.reverse;
+                routeArcs_[routeOffset_[static_cast<size_t>(node)] + local] = arc;
+            }
+        }
+        routeCapacity_.assign(routeArcs_.size(), 0);
+        routePotential_.assign(static_cast<size_t>(nodes), 0);
+        routeDistance_.assign(static_cast<size_t>(nodes), 0);
+        routePreviousNode_.assign(static_cast<size_t>(nodes), 0);
+        routePreviousArc_.assign(static_cast<size_t>(nodes), 0U);
+        // Lazy-deletion Dijkstra pushes at most one entry per successful
+        // relaxation (each arc relaxes at most once per search) plus the
+        // source, so this reservation is never exceeded in the timed loop.
+        routeHeap_.reserve(routeArcs_.size() + static_cast<size_t>(nodes) + 16U);
+        routeBuild_.clear();
+        routeBuild_.shrink_to_fit();
     }
 
-    uint64_t solveMinCostFlow() const {
-        auto graph = routeBase_;
-        const int nodes = static_cast<int>(graph.size());
+    uint64_t solveMinCostFlow() {
+        const int nodes = static_cast<int>(routeOffset_.size()) - 1;
         const int source = 0;
         const int sink = nodes - 1;
         const long long infinity = std::numeric_limits<long long>::max() / 4;
-        std::vector<long long> potential(static_cast<size_t>(nodes), 0);
-        std::vector<long long> distance(static_cast<size_t>(nodes));
-        std::vector<int> previousNode(static_cast<size_t>(nodes));
-        std::vector<int> previousEdge(static_cast<size_t>(nodes));
+        const size_t arcCount = routeArcs_.size();
+        for (size_t arc = 0; arc < arcCount; ++arc) routeCapacity_[arc] = routeArcs_[arc].capacity;
+        std::fill(routePotential_.begin(), routePotential_.end(), 0LL);
         int flow = 0;
         long long totalCost = 0;
 
+        // Same ordering as std::priority_queue<..., std::greater<>>, which is
+        // specified in terms of push_heap/pop_heap on its container.
         using QueueItem = std::pair<long long, int>;
+        const std::greater<QueueItem> later;
         while (flow < routeDemand_) {
-            std::fill(distance.begin(), distance.end(), infinity);
-            distance[static_cast<size_t>(source)] = 0;
-            std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<QueueItem>> queue;
-            queue.push({0, source});
-            while (!queue.empty()) {
-                const auto [dist, node] = queue.top();
-                queue.pop();
-                if (dist != distance[static_cast<size_t>(node)]) continue;
-                const auto& edges = graph[static_cast<size_t>(node)];
-                for (size_t edgeIndex = 0; edgeIndex < edges.size(); ++edgeIndex) {
-                    const RouteEdge& edge = edges[edgeIndex];
-                    if (edge.capacity <= 0) continue;
+            std::fill(routeDistance_.begin(), routeDistance_.end(), infinity);
+            routeDistance_[static_cast<size_t>(source)] = 0;
+            routeHeap_.clear();
+            routeHeap_.push_back({0, source});
+            std::push_heap(routeHeap_.begin(), routeHeap_.end(), later);
+            while (!routeHeap_.empty()) {
+                std::pop_heap(routeHeap_.begin(), routeHeap_.end(), later);
+                const auto [dist, node] = routeHeap_.back();
+                routeHeap_.pop_back();
+                if (dist != routeDistance_[static_cast<size_t>(node)]) continue;
+                const uint32_t first = routeOffset_[static_cast<size_t>(node)];
+                const uint32_t last = routeOffset_[static_cast<size_t>(node) + 1U];
+                for (uint32_t arc = first; arc < last; ++arc) {
+                    if (routeCapacity_[arc] <= 0) continue;
+                    const RouteEdge& edge = routeArcs_[arc];
                     const long long next = dist + edge.cost +
-                        potential[static_cast<size_t>(node)] - potential[static_cast<size_t>(edge.to)];
-                    if (next < distance[static_cast<size_t>(edge.to)]) {
-                        distance[static_cast<size_t>(edge.to)] = next;
-                        previousNode[static_cast<size_t>(edge.to)] = node;
-                        previousEdge[static_cast<size_t>(edge.to)] = static_cast<int>(edgeIndex);
-                        queue.push({next, edge.to});
+                        routePotential_[static_cast<size_t>(node)] - routePotential_[static_cast<size_t>(edge.to)];
+                    if (next < routeDistance_[static_cast<size_t>(edge.to)]) {
+                        routeDistance_[static_cast<size_t>(edge.to)] = next;
+                        routePreviousNode_[static_cast<size_t>(edge.to)] = node;
+                        routePreviousArc_[static_cast<size_t>(edge.to)] = arc;
+                        routeHeap_.push_back({next, edge.to});
+                        std::push_heap(routeHeap_.begin(), routeHeap_.end(), later);
                     }
                 }
             }
-            if (distance[static_cast<size_t>(sink)] == infinity) break;
+            if (routeDistance_[static_cast<size_t>(sink)] == infinity) break;
             for (int node = 0; node < nodes; ++node)
-                if (distance[static_cast<size_t>(node)] < infinity)
-                    potential[static_cast<size_t>(node)] += distance[static_cast<size_t>(node)];
+                if (routeDistance_[static_cast<size_t>(node)] < infinity)
+                    routePotential_[static_cast<size_t>(node)] += routeDistance_[static_cast<size_t>(node)];
 
             int augment = routeDemand_ - flow;
-            for (int node = sink; node != source; node = previousNode[static_cast<size_t>(node)]) {
-                const RouteEdge& edge = graph[static_cast<size_t>(previousNode[static_cast<size_t>(node)])]
-                    [static_cast<size_t>(previousEdge[static_cast<size_t>(node)])];
-                augment = std::min(augment, edge.capacity);
-            }
-            for (int node = sink; node != source; node = previousNode[static_cast<size_t>(node)]) {
-                RouteEdge& edge = graph[static_cast<size_t>(previousNode[static_cast<size_t>(node)])]
-                    [static_cast<size_t>(previousEdge[static_cast<size_t>(node)])];
-                edge.capacity -= augment;
-                graph[static_cast<size_t>(node)][static_cast<size_t>(edge.reverse)].capacity += augment;
-                totalCost += static_cast<long long>(augment) * edge.cost;
+            for (int node = sink; node != source; node = routePreviousNode_[static_cast<size_t>(node)])
+                augment = std::min(augment, routeCapacity_[routePreviousArc_[static_cast<size_t>(node)]]);
+            for (int node = sink; node != source; node = routePreviousNode_[static_cast<size_t>(node)]) {
+                const uint32_t arc = routePreviousArc_[static_cast<size_t>(node)];
+                routeCapacity_[arc] -= augment;
+                routeCapacity_[static_cast<size_t>(routeArcs_[arc].reverse)] += augment;
+                totalCost += static_cast<long long>(augment) * routeArcs_[arc].cost;
             }
             flow += augment;
         }
@@ -987,7 +1208,7 @@ private:
         while (Clock::now() < end) {
             const uint64_t result = solveMinCostFlow();
             if (result == 0) break;
-            g_sink.fetch_xor(result, std::memory_order_relaxed);
+            sink_ ^= result;
             ++solved;
         }
         return solved;
@@ -998,6 +1219,7 @@ private:
         for (size_t i = 0; i < key.size(); ++i)
             key[i] = static_cast<uint8_t>((seed_ >> ((i % 8U) * 8U)) + i * 31U + 0x5bU);
         aes256_expand_key(key.data(), aesRoundKeys_.data());
+        aesImplementation_ = detect_aes_implementation();
         aesPlain_.resize(kAesBytes);
         aesCipher_.resize(kAesBytes);
         for (size_t i = 0; i < aesPlain_.size(); ++i)
@@ -1006,30 +1228,26 @@ private:
 
     uint64_t runAes256(Clock::time_point end) {
         uint64_t encryptedBytes = 0;
-        std::array<uint8_t, 16> counter{};
-        std::array<uint8_t, 16> stream{};
+        uint64_t pass = 0;
+        constexpr size_t blocks = kAesBytes / 16U;
         while (Clock::now() < end) {
-            for (size_t block = 0; block < kAesBytes / 16U; ++block) {
-                uint64_t value = static_cast<uint64_t>(block) + seed_ +
-                    encryptedBytes / static_cast<uint64_t>(kAesBytes);
-                for (int i = 15; i >= 8; --i) {
-                    counter[static_cast<size_t>(i)] = static_cast<uint8_t>(value);
-                    value >>= 8U;
-                }
-                for (int i = 0; i < 8; ++i)
-                    counter[static_cast<size_t>(i)] = static_cast<uint8_t>(seed_ >> ((i % 8) * 8));
-                aes256_encrypt_block(counter.data(), stream.data(), aesRoundKeys_.data());
-                const size_t offset = block * 16U;
-                for (size_t j = 0; j < 16; ++j)
-                    aesCipher_[offset + j] = aesPlain_[offset + j] ^ stream[j];
+            aes256_ctr_xor(aesImplementation_, aesRoundKeys_.data(), seed_, seed_ + pass,
+                           aesPlain_.data(), aesCipher_.data(), blocks);
+            // Consume the whole ciphertext with an inexpensive, vectorisable
+            // 64-bit fold. 0.9.0 used a serial byte-wise FNV-1a hash here,
+            // which costs ~4 cycles/byte and would dominate hardware AES
+            // (~1 cycle/byte or less).
+            uint64_t fold = 0;
+            uint64_t sum = 0;
+            for (size_t offset = 0; offset < kAesBytes; offset += sizeof(uint64_t)) {
+                uint64_t word = 0;
+                std::memcpy(&word, aesCipher_.data() + offset, sizeof(word));
+                fold ^= word;
+                sum += word;
             }
-            uint64_t checksum = 1469598103934665603ULL;
-            for (uint8_t byte : aesCipher_) {
-                checksum ^= byte;
-                checksum *= 1099511628211ULL;
-            }
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= fold ^ (sum * 0x9E3779B97F4A7C15ULL);
             encryptedBytes += kAesBytes;
+            ++pass;
         }
         return encryptedBytes;
     }
@@ -1116,7 +1334,7 @@ private:
                 checksum ^= pixel;
                 checksum *= 1099511628211ULL;
             }
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= checksum;
             renderedPixels += static_cast<uint64_t>(kImageWidth) * kImageHeight;
         }
         return renderedPixels;
@@ -1197,7 +1415,7 @@ private:
             const double stateValue = energyAccumulator + positions_[0].x + velocities_[17].y;
             uint64_t stateBits = 0;
             std::memcpy(&stateBits, &stateValue, sizeof(stateBits));
-            g_sink.fetch_xor(stateBits, std::memory_order_relaxed);
+            sink_ ^= stateBits;
         }
         return interactions;
     }
@@ -1318,7 +1536,7 @@ private:
                 checksum ^= bits;
                 checksum *= 1099511628211ULL;
             }
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= checksum;
             cellUpdates += cells;
         }
         return cellUpdates;
@@ -1421,7 +1639,7 @@ private:
                     checksum *= 1099511628211ULL;
                 }
             }
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= checksum;
             fieldCellUpdates += cells * kTensorFields;
         }
         return fieldCellUpdates;
@@ -1532,7 +1750,7 @@ private:
         }
         uint64_t residualBits = 0;
         std::memcpy(&residualBits, &residualNorm, sizeof(residualBits));
-        g_sink.fetch_xor(checksum ^ residualBits, std::memory_order_relaxed);
+        sink_ ^= checksum ^ residualBits;
         return performed > 0 && std::isfinite(residualNorm)
             ? static_cast<uint64_t>(cells) * static_cast<uint64_t>(performed) : 0ULL;
     }
@@ -1694,13 +1912,17 @@ private:
         uint64_t delivered = 0;
         uint64_t totalLatency = 0;
         uint64_t checksum = 1469598103934665603ULL;
-        // Bound each slice to 256 events so the single-core suite can recheck
-        // affinity/cancellation frequently instead of waiting for a full
-        // simulation scenario to drain.
+        // Events are processed in fixed batches of 256 with ONE clock read per
+        // batch. 0.9.0 read the clock on every event. Where the clock has no
+        // vDSO fast path (32-bit ARM kernels before 4.1, 32-bit apps on arm64
+        // kernels before 5.3, or a clocksource the vDSO cannot read) every
+        // read is a system call, which penalised exactly those devices. A
+        // batch is ~50-200 us, so the runner still rechecks placement and
+        // cancellation often.
         constexpr uint32_t kEventBatch = 256;
         while (Clock::now() < end) {
             uint32_t batch = 0;
-            while (batch < kEventBatch && Clock::now() < end) {
+            while (batch < kEventBatch) {
                 if (networkHeap_.empty()) resetNetworkScenario();
                 if (!processNetworkEvent(delivered, totalLatency, checksum)) break;
                 ++batch;
@@ -1709,7 +1931,7 @@ private:
             checksum ^= (eventsProcessed << 1U) ^ totalLatency ^ delivered;
             checksum *= 1099511628211ULL;
         }
-        g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+        sink_ ^= checksum;
         return eventsProcessed;
     }
 
@@ -1718,6 +1940,10 @@ private:
         compressionInput_.resize(bytes);
         compressionOutput_.resize(static_cast<size_t>(compressBound(static_cast<uLong>(bytes))));
         compressionDecoded_.resize(bytes);
+        // Same parameters compress2(..., Z_BEST_COMPRESSION) uses internally:
+        // deflateInit -> windowBits 15, memLevel 8, default strategy.
+        deflaterReady_ = deflateInit(&deflater_, Z_BEST_COMPRESSION) == Z_OK;
+        inflaterReady_ = inflateInit(&inflater_) == Z_OK;
         uint32_t state = static_cast<uint32_t>(seed_) ^ 0xC8013EA4U;
         auto nextRandom = [&state]() -> uint32_t {
             state ^= state << 13U;
@@ -1744,29 +1970,35 @@ private:
     }
 
     uint64_t runHighRatioCompression(Clock::time_point end) {
-        const uLong inputBytes = static_cast<uLong>(compressionInput_.size());
+        if (!deflaterReady_ || !inflaterReady_) return 0;
+        const uInt inputBytes = static_cast<uInt>(compressionInput_.size());
         uint64_t processedBytes = 0;
         while (Clock::now() < end) {
-            uLongf compressedBytes = static_cast<uLongf>(compressionOutput_.size());
-            const int compressed = compress2(
-                compressionOutput_.data(), &compressedBytes,
-                compressionInput_.data(), inputBytes, Z_BEST_COMPRESSION);
-            if (compressed != Z_OK) break;
-            uLongf decodedBytes = static_cast<uLongf>(compressionDecoded_.size());
-            const int decoded = uncompress(
-                compressionDecoded_.data(), &decodedBytes,
-                compressionOutput_.data(), compressedBytes);
-            if (decoded != Z_OK || decodedBytes != inputBytes ||
+            if (deflateReset(&deflater_) != Z_OK) break;
+            deflater_.next_in = const_cast<Bytef*>(compressionInput_.data());
+            deflater_.avail_in = inputBytes;
+            deflater_.next_out = compressionOutput_.data();
+            deflater_.avail_out = static_cast<uInt>(compressionOutput_.size());
+            if (deflate(&deflater_, Z_FINISH) != Z_STREAM_END) break;
+            const size_t compressedBytes = static_cast<size_t>(deflater_.total_out);
+
+            if (inflateReset(&inflater_) != Z_OK) break;
+            inflater_.next_in = compressionOutput_.data();
+            inflater_.avail_in = static_cast<uInt>(compressedBytes);
+            inflater_.next_out = compressionDecoded_.data();
+            inflater_.avail_out = static_cast<uInt>(compressionDecoded_.size());
+            if (inflate(&inflater_, Z_FINISH) != Z_STREAM_END ||
+                inflater_.total_out != static_cast<uLong>(inputBytes) ||
                 std::memcmp(compressionInput_.data(), compressionDecoded_.data(), compressionInput_.size()) != 0)
                 break;
             uint64_t checksum = 1469598103934665603ULL;
-            const size_t stride = std::max<size_t>(1, static_cast<size_t>(compressedBytes) / 4096U);
+            const size_t stride = std::max<size_t>(1, compressedBytes / 4096U);
             for (size_t i = 0; i < compressedBytes; i += stride) {
                 checksum ^= compressionOutput_[i];
                 checksum *= 1099511628211ULL;
             }
             checksum ^= compressedBytes;
-            g_sink.fetch_xor(checksum, std::memory_order_relaxed);
+            sink_ ^= checksum;
             processedBytes += inputBytes;
         }
         return processedBytes;
@@ -1778,7 +2010,9 @@ private:
 // are excluded from measured throughput.
 [[maybe_unused]] uint64_t run_one(int id, Clock::time_point end, uint64_t seed) {
     CpuSuiteWorkload workload(id, seed);
-    return workload.runUntil(end);
+    const uint64_t units = workload.runUntil(end);
+    publish_sink(workload.sink());
+    return units;
 }
 
 const char* memory_kernel_name(int kernel) {
@@ -1844,9 +2078,8 @@ inline int clamp_suite_duration_ms(int ms) { return std::max(kMinSuiteDurationMs
 inline int clamp_cooldown_ms(int ms) { return std::max(0, std::min(kMaxCooldownMs, ms)); }
 
 // Dataset seeds: multi-core worker t uses t + 1, a standalone single-core run
-// uses 1, and single-core suite lane w uses w + 1.
+// and single-core suite lane w both use w + 1.
 inline uint64_t multi_core_seed(int worker) { return static_cast<uint64_t>(worker + 1); }
-constexpr uint64_t kSingleCoreSeed = 1;
 inline uint64_t suite_lane_seed(int workloadId) { return static_cast<uint64_t>(workloadId + 1); }
 
 // Three STREAM arrays: aim well past the largest cache, bounded for low-RAM phones.
@@ -1859,12 +2092,14 @@ uint64_t compute_recommended_stream_bytes(uint64_t totalRam, uint64_t largestCac
     return (recommended / 4096ULL) * 4096ULL;
 }
 
-constexpr uint64_t kMinMemoryArrayBytes = 16ULL * 1024ULL;
+// The cache sweep starts at 4 KiB per array (12 KiB working set, inside any
+// L1D); arrays are whole 64-byte cache lines.
+constexpr uint64_t kMinMemoryArrayBytes = 4ULL * 1024ULL;
 constexpr uint64_t kMaxMemoryArrayBytes = 32ULL * 1024ULL * 1024ULL;
 
 uint64_t clamp_memory_array_bytes(uint64_t requested) {
-    uint64_t bytes = std::max(kMinMemoryArrayBytes, std::min(kMaxMemoryArrayBytes, requested));
-    return (bytes / sizeof(float)) * sizeof(float);
+    const uint64_t bytes = std::max(kMinMemoryArrayBytes, std::min(kMaxMemoryArrayBytes, requested));
+    return (bytes / 64ULL) * 64ULL;
 }
 
 // First-touch initialization (untimed). Distinct, non-constant data prevents
@@ -1877,26 +2112,172 @@ void init_memory_arrays(float* a, float* b, float* c, size_t elements) {
     }
 }
 
-// Worker chunk on 64-byte boundaries (16 float32) to avoid false sharing.
-void memory_worker_range(size_t elements, int threadCount, int worker, size_t& begin, size_t& finish) {
-    const size_t alignedChunk = (elements / (static_cast<size_t>(threadCount) * 16ULL)) * 16ULL;
-    begin = alignedChunk * static_cast<size_t>(worker);
-    finish = (worker == threadCount - 1) ? elements : begin + alignedChunk;
+// Shared-array mode: worker `index` of `count` gets a chunk on 64-byte
+// boundaries (16 float32) to avoid false sharing.
+void memory_worker_range(size_t elements, int count, int index, size_t& begin, size_t& finish) {
+    const size_t alignedChunk = (elements / (static_cast<size_t>(count) * 16ULL)) * 16ULL;
+    begin = alignedChunk * static_cast<size_t>(index);
+    finish = (index == count - 1) ? elements : begin + alignedChunk;
 }
 
-// Timed streaming loop for one worker; returns logical bytes moved.
-uint64_t run_memory_worker(int kernel, float* a, float* b, float* c,
-                           size_t begin, size_t finish, Clock::time_point end) {
-    const uint64_t bytesPerElement = memory_bytes_per_element(kernel);
+// Streams `begin..finish` repeatedly until `end`. Passes are batched so one
+// batch moves at least ~1 MiB of logical traffic before the clock is read:
+// with L1-sized arrays a single pass takes well under a microsecond, and a
+// clock read per pass (0.9.0) distorted small-array bandwidth, badly so on
+// kernels without a vDSO clock.
+uint64_t stream_until(int kernel, float* a, float* b, float* c, size_t begin, size_t finish,
+                      Clock::time_point end) {
+    const uint64_t passBytes = static_cast<uint64_t>(finish - begin) * memory_bytes_per_element(kernel);
+    if (passBytes == 0) return 0;
+    const uint64_t repeats = std::max<uint64_t>(1, (1024ULL * 1024ULL) / passBytes);
     uint64_t bytes = 0;
     while (Clock::now() < end) {
-        execute_memory_kernel(kernel, a, b, c, begin, finish);
-        memory_compiler_barrier();
-        bytes += static_cast<uint64_t>(finish - begin) * bytesPerElement;
+        for (uint64_t r = 0; r < repeats; ++r) {
+            execute_memory_kernel(kernel, a, b, c, begin, finish);
+            // Prevent the optimizer from collapsing repeated streaming passes.
+            memory_compiler_barrier();
+        }
+        bytes += passBytes * repeats;
     }
     const float* observed = (kernel == 0 || kernel == 2) ? c : (kernel == 1 ? b : a);
     uint32_t bits = 0;
     if (begin < finish) std::memcpy(&bits, observed + begin, sizeof(bits));
-    g_sink.fetch_xor(bits, std::memory_order_relaxed);
+    publish_sink(bits);
     return bytes;
+}
+
+// ---------------------------------------------------------------------------
+// Memory latency: dependent random pointer chase over one cache line per node.
+// The chain is a single random cycle through every 64-byte line of the
+// working set, so hardware prefetchers cannot predict it and each load waits
+// for the previous one. Large sizes include TLB misses, as in other
+// "full random" latency tests.
+// ---------------------------------------------------------------------------
+constexpr uint64_t kLatencyLineBytes = 64;
+constexpr uint64_t kMinLatencyBytes = 4096ULL;
+constexpr uint64_t kMaxLatencyBytes = 512ULL * 1024ULL * 1024ULL;
+
+uint64_t clamp_latency_bytes(uint64_t requested) {
+    return std::max(kMinLatencyBytes, std::min(kMaxLatencyBytes, requested)) /
+           kLatencyLineBytes * kLatencyLineBytes;
+}
+
+#if defined(_MSC_VER) && !defined(__clang__)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+void* chase_pointers(void* p, uint64_t blocksOf16) {
+    while (blocksOf16-- > 0) {
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+        p = *static_cast<void**>(p); p = *static_cast<void**>(p);
+    }
+    return p;
+}
+
+// Links every line of `base` (`bytes` long) into one random cycle. `order`
+// is caller-provided scratch of bytes / 64 entries (the engine is built with
+// -fno-exceptions, so runners allocate it and report failure themselves).
+void build_latency_chain(char* base, uint64_t bytes, uint32_t* order) {
+    const size_t lines = static_cast<size_t>(bytes / kLatencyLineBytes);
+    for (size_t i = 0; i < lines; ++i) order[i] = static_cast<uint32_t>(i);
+    uint64_t state = 0x2545F4914F6CDD1DULL ^ bytes;
+    for (size_t i = lines - 1; i > 0; --i) {
+        state ^= state << 13U; state ^= state >> 7U; state ^= state << 17U;
+        const size_t j = static_cast<size_t>(state % (i + 1));
+        std::swap(order[i], order[j]);
+    }
+    for (size_t k = 0; k < lines; ++k) {
+        void** node = reinterpret_cast<void**>(base + static_cast<size_t>(order[k]) * kLatencyLineBytes);
+        *node = base + static_cast<size_t>(order[(k + 1) % lines]) * kLatencyLineBytes;
+    }
+}
+
+struct LatencyMeasurement {
+    bool ok = false;
+    double bestNs = 0.0;
+    uint64_t loadsPerRound = 0;
+    int rounds = 0;
+    int discarded = 0;
+};
+
+// Calibrates to ~12 ms, then keeps the fastest of three ~40 ms rounds.
+// `placementOk` is asked before and after every round; a round whose
+// placement changed is discarded, and `repin` (returning false = give up) is
+// called before trying again.
+template <typename PlacementOk, typename Repin>
+LatencyMeasurement measure_latency_chain(char* base, uint64_t bytes, PlacementOk&& placementOk, Repin&& repin) {
+    LatencyMeasurement m;
+    const uint64_t lines = bytes / kLatencyLineBytes;
+    void* p = base;
+    // One untimed lap brings the working set into whatever level holds it.
+    p = chase_pointers(p, std::max<uint64_t>(1, lines / 16U + 1U));
+    double bestNs = std::numeric_limits<double>::max();
+    uint64_t blocks = 4096;  // 65,536 loads
+    for (int calibration = 0; calibration < 24; ++calibration) {
+        const auto t0 = Clock::now();
+        p = chase_pointers(p, blocks);
+        const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (seconds >= 0.012) {
+            blocks = std::max<uint64_t>(1, static_cast<uint64_t>(blocks * (0.040 / seconds)));
+            break;
+        }
+        blocks *= 2;
+    }
+    for (int attempt = 0; attempt < 8 && m.rounds < 3; ++attempt) {
+        if (!placementOk()) {
+            ++m.discarded;
+            if (!repin()) break;
+            continue;
+        }
+        const auto t0 = Clock::now();
+        p = chase_pointers(p, blocks);
+        const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (!placementOk()) { ++m.discarded; continue; }
+        bestNs = std::min(bestNs, seconds * 1.0e9 / static_cast<double>(blocks * 16ULL));
+        ++m.rounds;
+    }
+    publish_sink(reinterpret_cast<uintptr_t>(p));
+    m.ok = m.rounds > 0;
+    m.bestNs = m.ok ? bestNs : 0.0;
+    m.loadsPerRound = blocks * 16ULL;
+    return m;
+}
+
+std::string latency_result_json(const LatencyMeasurement& m, uint64_t bytes, int cpu, bool affinityApplied,
+                                bool targetWasOffline, const char* placement) {
+    std::ostringstream json;
+    json << std::fixed << std::setprecision(4)
+         << "{\"ok\":true,\"kernel\":\"LATENCY\""
+         << ",\"arrayBytes\":" << bytes
+         << ",\"totalWorkingSetBytes\":" << bytes
+         << ",\"latencyNs\":" << m.bestNs
+         << ",\"loadsPerRound\":" << m.loadsPerRound
+         << ",\"rounds\":" << m.rounds
+         << ",\"discardedRounds\":" << m.discarded
+         << ",\"threadsUsed\":1,\"affinityApplied\":" << (affinityApplied ? "true" : "false")
+         << ",\"tolerantPlacement\":true"
+         << ",\"placement\":\"" << placement << "\""
+         << ",\"targetWasOffline\":" << (targetWasOffline ? "true" : "false")
+         << ",\"executionCpu\":" << cpu
+         << ",\"targetCpus\":[" << (cpu >= 0 ? std::to_string(cpu) : "") << "]"
+         << ",\"executionCpus\":[" << (cpu >= 0 ? std::to_string(cpu) : "") << "]"
+         << ",\"executionCpusEnd\":[" << (cpu >= 0 ? std::to_string(cpu) : "") << "]}";
+    return json.str();
+}
+
+template <typename T>
+void append_list(std::ostringstream& out, const std::vector<T>& values) {
+    out << "[";
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (i) out << ",";
+        out << values[i];
+    }
+    out << "]";
 }

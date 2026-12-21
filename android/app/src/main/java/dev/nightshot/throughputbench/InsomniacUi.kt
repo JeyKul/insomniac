@@ -4,11 +4,13 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -140,8 +142,54 @@ sealed interface UiElement {
         val onDismiss: () -> Unit,
         val onConfirm: () -> Unit
     ) : UiElement
+    data class ResultsWithLeaderboard(
+        val results: CpuResults,
+        val single: UiLeaderboard,
+        val multi: UiLeaderboard,
+        val initialTab: Int,
+        val onTabChanged: (Int) -> Unit
+    ) : UiElement
+    data class Compare(val data: UiCompare) : UiElement
     data object Divider : UiElement
 }
+
+data class UiLeaderboardEntry(
+    val name: String,
+    val subtitle: String,
+    val score: Double,
+    val scoreText: String,
+    val sections: List<Pair<String, String>>,
+    val isOwn: Boolean,
+    val onCompare: (() -> Unit)?
+)
+
+data class UiLeaderboard(
+    val isMulti: Boolean,
+    val entries: List<UiLeaderboardEntry>,
+    val notice: String?
+)
+
+data class UiCompareRow(
+    val label: String,
+    val own: Double?,
+    val ownText: String,
+    val target: Double?,
+    val targetText: String,
+    val percentText: String,
+    val advantage: Boolean?,
+    val headline: Boolean = false
+)
+
+data class UiCompare(
+    val ownName: String,
+    val ownSubtitle: String,
+    val targetName: String,
+    val targetSubtitle: String,
+    val modeLabel: String,
+    val isMulti: Boolean,
+    val rows: List<UiCompareRow>,
+    val footnote: String
+)
 
 data class UiScoreLane(
     val label: String,
@@ -295,6 +343,8 @@ private fun UiElementView(element: UiElement) {
             }
         }
         is UiElement.CpuResults -> CpuResultsView(element)
+        is UiElement.ResultsWithLeaderboard -> ResultsWithLeaderboardView(element)
+        is UiElement.Compare -> CompareView(element.data)
         is UiElement.ScoreBuilder -> ScoreBuilderView(element.data)
         is UiElement.Progress -> ProgressView(element)
         is UiElement.ConfirmDialog -> AlertDialog(
@@ -505,6 +555,167 @@ private fun ScoreBuilderRow(name: String, score: String?, throughput: String?, a
             }
             Button(onClick = onRun, enabled = !busy, shape = RoundedCornerShape(12.dp), contentPadding = ButtonDefaults.ContentPadding) {
                 Text(action, fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+private val ResultTabs = listOf("Results", "Single Core", "Multi Core")
+
+@Composable
+private fun ResultsWithLeaderboardView(item: UiElement.ResultsWithLeaderboard) {
+    var tab by remember(item.results, item.initialTab) { mutableIntStateOf(item.initialTab.coerceIn(0, ResultTabs.lastIndex)) }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            ResultTabs.forEachIndexed { index, label ->
+                val onClick = {
+                    tab = index
+                    item.onTabChanged(index)
+                }
+                if (tab == index) {
+                    Button(onClick = onClick, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
+                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                    }
+                } else {
+                    OutlinedButton(onClick = onClick, modifier = Modifier.weight(1f), shape = RoundedCornerShape(14.dp)) {
+                        Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
+        when (tab) {
+            1 -> LeaderboardView(item.single)
+            2 -> LeaderboardView(item.multi)
+            else -> CpuResultsView(item.results)
+        }
+    }
+}
+
+@Composable
+private fun LeaderboardView(board: UiLeaderboard) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        board.notice?.let {
+            Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        }
+        val maxScore = board.entries.maxOfOrNull { it.score }?.takeIf { it > 0.0 } ?: 1.0
+        board.entries.forEach { entry -> LeaderboardBar(entry, board.isMulti, maxScore) }
+    }
+}
+
+@Composable
+private fun LeaderboardBar(entry: UiLeaderboardEntry, isMulti: Boolean, maxScore: Double) {
+    var expanded by remember(entry.name, entry.isOwn, isMulti) { mutableStateOf(false) }
+    val accent = if (isMulti) InsomniacRed else InsomniacOrange
+    val container = if (entry.isOwn) accent else MaterialTheme.colorScheme.surface
+    val onContainer = if (entry.isOwn) Color.White else MaterialTheme.colorScheme.onSurface
+    val muted = if (entry.isOwn) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.onSurfaceVariant
+    val track = if (entry.isOwn) Color.White.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant
+    val fill = if (entry.isOwn) Color.White else accent.copy(alpha = 0.75f)
+    val fraction = (entry.score / maxScore).toFloat().coerceIn(0.02f, 1f)
+    Card(
+        onClick = { expanded = !expanded },
+        modifier = Modifier.fillMaxWidth().animateContentSize(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = container)
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(entry.name, color = onContainer, fontWeight = if (entry.isOwn) FontWeight.Bold else FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (entry.subtitle.isNotBlank()) {
+                        Text(entry.subtitle, color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(entry.scoreText, color = onContainer, fontWeight = FontWeight.Black, style = MaterialTheme.typography.titleMedium)
+            }
+            Box(Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(5.dp)).background(track)) {
+                Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().clip(RoundedCornerShape(5.dp)).background(fill))
+            }
+            AnimatedVisibility(expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        entry.sections.forEach { (label, value) ->
+                            Column(
+                                Modifier.weight(1f)
+                                    .background(if (entry.isOwn) Color.White.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 6.dp, vertical = 7.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(value, color = onContainer, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                Text(label, color = muted, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                    entry.onCompare?.let { onCompare ->
+                        OutlinedButton(onClick = onCompare, shape = RoundedCornerShape(12.dp), modifier = Modifier.align(Alignment.End)) {
+                            Text("Compare", fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompareView(data: UiCompare) {
+    val accent = if (data.isMulti) InsomniacRed else InsomniacOrange
+    val dark = isSystemInDarkTheme()
+    val better = if (dark) Color(0xFF7BD88F) else Color(0xFF1E7A34)
+    val worse = if (dark) Color(0xFFFF8A80) else Color(0xFFC62828)
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Card(shape = RoundedCornerShape(22.dp), colors = CardDefaults.cardColors(containerColor = accent)) {
+            Column(Modifier.fillMaxWidth().padding(18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(data.modeLabel.uppercase(), color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
+                Text(data.ownName, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (data.ownSubtitle.isNotBlank()) Text(data.ownSubtitle, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
+                Text("vs", color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelLarge)
+                Text(data.targetName, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                if (data.targetSubtitle.isNotBlank()) Text(data.targetSubtitle, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
+            }
+        }
+        data.rows.forEach { row ->
+            val maxValue = maxOf(row.own ?: 0.0, row.target ?: 0.0).takeIf { it > 0.0 } ?: 1.0
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = if (row.headline) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surface)
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(row.label, modifier = Modifier.weight(1f), fontWeight = if (row.headline) FontWeight.Bold else FontWeight.SemiBold, style = if (row.headline) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge)
+                        val chipColor = when (row.advantage) {
+                            true -> better
+                            false -> worse
+                            null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        Text(
+                            row.percentText,
+                            color = chipColor,
+                            fontWeight = FontWeight.Black,
+                            modifier = Modifier.background(chipColor.copy(alpha = 0.12f), RoundedCornerShape(10.dp)).padding(horizontal = 9.dp, vertical = 3.dp)
+                        )
+                    }
+                    CompareBar(data.ownName, row.ownText, row.own, maxValue, accent)
+                    CompareBar(data.targetName, row.targetText, row.target, maxValue, MaterialTheme.colorScheme.outline)
+                }
+            }
+        }
+        Text(data.footnote, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun CompareBar(name: String, valueText: String, value: Double?, maxValue: Double, color: Color) {
+    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(name, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(valueText, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+        }
+        Box(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).background(MaterialTheme.colorScheme.surfaceVariant)) {
+            if (value != null && value > 0.0) {
+                Box(Modifier.fillMaxWidth((value / maxValue).toFloat().coerceIn(0.02f, 1f)).fillMaxHeight().clip(RoundedCornerShape(4.dp)).background(color))
             }
         }
     }

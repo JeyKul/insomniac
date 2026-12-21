@@ -10,9 +10,16 @@ extern "C" {
 
 #define INS_WORKLOAD_COUNT 10
 /* Scoring generation. Bump when workloads, timing rules or references change. */
-#define INS_SCORE_VERSION "TB-8.1-NOKIA8-SD835"
+#define INS_SCORE_VERSION "TB-9.5-NOKIA8-SD835"
 /* Each workload is normalized to this many points at reference throughput. */
 #define INS_REFERENCE_POINTS 800.0
+
+/* Sections of the overall score (0.9.5b): weighted geometric mean of the
+ * per-section geometric means. */
+#define INS_SECTION_INTEGER 0  /* video, route planning, network, compression: 48% */
+#define INS_SECTION_FLOAT 1    /* ray tracing, MD, LBM, tensor, FEM: 48% */
+#define INS_SECTION_CRYPTO 2   /* AES-256 CTR: 4% */
+#define INS_SECTION_COUNT 3
 
 const char* ins_engine_version(void);
 const char* ins_platform(void);          /* "android", "linux", "windows", "macos", "ios" */
@@ -24,6 +31,11 @@ const char* ins_workload_unit(int workload);
 double ins_reference_throughput(int workload);
 /* 800 * throughput / reference, or 0 if not computable. */
 double ins_score(int workload, double throughput);
+int ins_workload_section(int workload);  /* INS_SECTION_*, or -1 */
+double ins_section_weight(int section);
+/* Overall score from INS_WORKLOAD_COUNT workload scores (index = workload id).
+ * Returns 0 if any score is missing or not positive. */
+double ins_aggregate_score(const double* scores);
 
 char* ins_get_cpu_info(void);
 char* ins_get_memory_info(void);
@@ -40,7 +52,15 @@ char* ins_run_single_core_suite(int targetCpu, int warmupMs, int durationMs, int
 char* ins_profile_core(int cpu, int warmupMs, int sampleMs, int repetitions);
 char* ins_profile_all_possible_cores(int warmupMs, int sampleMs, int repetitions, int activationMs);
 
-char* ins_run_memory_workload(int kernel, int threads, int durationMs, int targetCpu, long long arrayBytes);
+/* STREAM-style kernel (0 COPY, 1 SCALE, 2 ADD, 3 TRIAD). perThreadArrays != 0
+ * gives every worker its own three arrays of arrayBytes (cache sweep: same
+ * per-core footprint in single- and multi-core runs); 0 splits one set of
+ * arrays between the workers (large-array bandwidth). */
+char* ins_run_memory_workload(int kernel, int threads, int durationMs, int targetCpu, long long arrayBytes,
+                              int perThreadArrays);
+/* Dependent random pointer-chase latency over `bytes` on one CPU
+ * (targetCpu < 0: wherever the scheduler places it). */
+char* ins_run_latency_point(int targetCpu, long long bytes);
 
 void ins_free(char* json);
 
