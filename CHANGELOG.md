@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.7-alpha.4 — memory and Score Builder results
+
+- Memory results: "Share result file" on the memory results screen. The file holds every measurement of the run (cache sweep, STREAM kernels, latency points); the bot checks it and the results site lists it on the Memory board (ranked by STREAM TRIAD, full charts on the result page). The CLI writes the same file with `insomniac memory --result <file>`.
+- Score Builder results: "Share optimized result file". Listed on their own Optimized board, never mixed with single runs.
+- Samsung phones add their colour code to result files (from the product code), so the results site can show the official photo in the right colour.
+- The scoring scale is shown as TB-9.5 everywhere (stored identifier unchanged).
+
 ## 0.9.7-alpha.3 — OpenGL ES 3.0 / OpenGL 3.3
 
 - Third GPU API, selectable everywhere: OpenGL ES 3.0 on Android, OpenGL 3.3 core on desktops, for GPUs and drivers without ES 3.1 / GL 4.3 (Galaxy S4/S5, Note 3, Nexus 5, older PCs). Same shader sources; the scene's bloom and sun shafts run as fragment passes generated from the compute shaders (frame 300 matches Vulkan, PSNR 50 dB). The compute test needs compute shaders and is reported as not supported; the GPU score of the other five tests carries its own score version `GPU-0.2-GL3`.
