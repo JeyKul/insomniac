@@ -10,6 +10,10 @@
 - CI builds Linux x86_64/arm64, Windows x64/ARM64 (single static `.exe`) and Android.
   Tags `vX.Y.Z-alpha.N` / `-beta.N` / `X.Y.Z` publish to GitHub Releases.
 
+- Upstream 0.9.7 merged into the shared engine (hardware AES, TB-9.5 weighted
+  scores, latency sweep, combined hotplug handling). Vector launcher icon with
+  themed-icon support.
+
 ## Next
 - Pin one LLVM/clang version across all CI builds (Android NDK, clang-cl, Linux) so codegen matches exactly.
 - Engine-owned allocator for workloads that allocate (route planning, network sim) so OS heap speed does not skew results.

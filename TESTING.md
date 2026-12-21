@@ -1,4 +1,19 @@
-# Insomniac 0.9.0 Beta — device verification plan
+# Insomniac 0.9.3b Beta — device verification plan
+
+## 0.9.3b acceptance (corrective release)
+
+Install a build signed with the same key as the installed app using `adb install -r` to keep history. Confirm version 0.9.3b and version code 20.
+
+1. **Startup target:** after the startup profile finishes, the CPU home screen shows "Single-core target: CPU N · TIER". On the Nokia 8 this should be a big core (lowest ID of the big cluster). On a device with a prime core it should be the prime core.
+2. **Hotplug device (mpdecision/msm_hotplug):** with hotplug enabled, run `Single Core + Multi Core` several times. The single-core lanes must run on the startup target even if it was offline when the phase started. No run may be voided by the cooldown between lanes. Multi-core should normally show all cores. If a core cannot be onlined, the results show "Multi-core ran on N of M CPUs" and still produce a score.
+3. **Keep screen on:** start a CPU run and leave the phone untouched beyond the screen timeout. The screen must stay on until the results appear, then follow the normal timeout again. Repeat during the startup profile and a memory run.
+4. **Crypto:** the AES-256 CTR row shows "ARMv8 Crypto Extensions" on ARMv8 devices with the crypto extensions (SD835, Exynos 8895/9810), and no suffix or "Software" on ARMv7 devices. Expect AES throughput to rise by well over an order of magnitude on ARMv8 CE devices, so their aggregates rise too.
+5. **Compression/route/network:** confirm all three complete and validate. Changes against 0.9.0 come from the bundled zlib and from the removed allocations and per-event clock reads.
+6. **Memory:** the cache sweep shows 11 rows from 12 KiB to 12 MiB per core. The latency sweep runs from 4 KiB to 256 MiB (less on devices with under 2 GiB RAM) and shows the L1/L2/L3/DRAM steps. Multi mode runs latency on the startup target.
+7. **Score Builder and Developer override:** unchanged flows. Verify they still run, the override can still pick any CPU, and Score Builder results are stored as before.
+8. **History:** 0.9.0 runs still open and score as before. New runs show the new rows.
+
+# Insomniac 0.9.0 Beta — device verification plan (previous release)
 
 The 0.9.0 source introduces a Compose/Material 3 presentation layer and new Score Builder workflow while preserving the ten native CPU workloads and 0.8.1 Nokia 8 calibration. Host-native tests do not replace the Android build or handset acceptance checks below.
 

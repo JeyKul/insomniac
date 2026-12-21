@@ -251,6 +251,8 @@ void plat_aligned_free(void* p) { std::free(p); }
 
 // ---------------- shared runner logic ----------------
 
+constexpr int kPlacementSliceMs = 20;
+
 const std::vector<LogicalCpu>& cpu_list() {
     static const std::vector<LogicalCpu> cpus = plat_cpus();
     return cpus;
@@ -266,12 +268,113 @@ const char* placement_mode() {
     return plat_affinity_supported() ? "pinned" : "scheduler_qos";
 }
 
-template <typename T>
-void write_list(std::ostringstream& out, const std::vector<T>& values) {
-    for (size_t i = 0; i < values.size(); ++i) {
-        if (i) out << ",";
-        out << values[i];
+bool on_cpu(int id) { return plat_current_cpu(cpu_list()) == id; }
+
+std::string cpu_list_json(int cpu) { return cpu >= 0 ? "[" + std::to_string(cpu) + "]" : "[]"; }
+
+// Same rule as the Linux runner: a slice whose placement changed is not
+// counted, the thread is re-pinned, re-warmed briefly, and measurement
+// continues until the full verified duration is collected. Without hard
+// affinity every slice counts.
+struct PortableLane {
+    bool ok = false;
+    bool cancelled = false;
+    const char* error = "";
+    uint64_t units = 0;
+    double validSeconds = 0.0;
+    int cpuStart = -1;
+    int cpuEnd = -1;
+    int repins = 0;
+    int discardedSlices = 0;
+    int aesImplementation = -1;
+};
+
+using PortableProgressFn = std::function<void(double)>;
+
+bool portable_verified_phase(CpuSuiteWorkload& workload, int cpu, int durationMs, bool measure,
+                             PortableLane& lane, const std::atomic<bool>* cancel,
+                             const PortableProgressFn& progress) {
+    const bool pinned = cpu >= 0 && plat_affinity_supported();
+    const LogicalCpu* target = pinned ? find_cpu(cpu) : nullptr;
+    const double goal = static_cast<double>(std::max(0, durationMs)) / 1000.0;
+    const auto hardDeadline = Clock::now() + std::chrono::milliseconds(static_cast<int64_t>(durationMs) * 3 + 1000);
+    double valid = 0.0;
+    uint64_t units = 0;
+    bool first = true;
+    while (valid < goal) {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            lane.cancelled = true;
+            lane.error = "cancelled";
+            return false;
+        }
+        if (Clock::now() > hardDeadline) {
+            lane.error = "placement_unstable";
+            return false;
+        }
+        if (pinned && !on_cpu(cpu)) {
+            ++lane.repins;
+            if (!target || !plat_pin(*target)) {
+                lane.error = "exclusive_affinity_not_obtained";
+                return false;
+            }
+            (void)workload.runUntil(Clock::now() + std::chrono::milliseconds(250));
+            continue;
+        }
+        if (first && measure) lane.cpuStart = plat_current_cpu(cpu_list());
+        first = false;
+        const auto sliceStart = Clock::now();
+        const auto remaining = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(goal - valid));
+        const uint64_t done = workload.runUntil(
+            sliceStart + std::min<Clock::duration>(std::chrono::milliseconds(kPlacementSliceMs), remaining));
+        const auto finished = Clock::now();
+        if (!pinned || on_cpu(cpu)) {
+            valid += std::chrono::duration<double>(finished - sliceStart).count();
+            units += done;
+        } else {
+            ++lane.discardedSlices;
+        }
+        if (progress && goal > 0.0) progress(std::min(1.0, valid / goal));
     }
+    if (measure) {
+        lane.units = units;
+        lane.validSeconds = valid;
+        lane.cpuEnd = plat_current_cpu(cpu_list());
+    }
+    return true;
+}
+
+PortableLane portable_single_core_lane(int workloadId, int cpu, int warmupMs, int durationMs,
+                                       const std::atomic<bool>* cancel,
+                                       const PortableProgressFn& warmupProgress,
+                                       const PortableProgressFn& measureProgress) {
+    PortableLane lane;
+    CpuSuiteWorkload prepared(workloadId, suite_lane_seed(workloadId));
+    if (workloadId == 2) lane.aesImplementation = prepared.aesImplementation();
+    bool ok = warmupMs <= 0 || portable_verified_phase(prepared, cpu, warmupMs, false, lane, cancel, warmupProgress);
+    if (ok) ok = portable_verified_phase(prepared, cpu, durationMs, true, lane, cancel, measureProgress);
+    publish_sink(prepared.sink());
+    lane.ok = ok && lane.units > 0 && lane.validSeconds > 0.0;
+    if (ok && !lane.ok) lane.error = "no_work_completed";
+    return lane;
+}
+
+void append_portable_lane(std::ostringstream& json, const PortableLane& lane, bool wantPin) {
+    json << std::fixed << std::setprecision(6)
+         << ",\"ok\":" << (lane.ok ? "true" : "false")
+         << ",\"throughput\":" << (lane.validSeconds > 0.0 ? static_cast<double>(lane.units) / lane.validSeconds : 0.0)
+         << ",\"affinityApplied\":" << (lane.ok && wantPin ? "true" : "false")
+         << ",\"placement\":\"" << placement_mode() << "\""
+         << ",\"threadsUsed\":1"
+         << ",\"executionCpu\":" << lane.cpuStart
+         << ",\"executionCpus\":" << cpu_list_json(lane.cpuStart)
+         << ",\"executionCpusEnd\":" << cpu_list_json(lane.cpuEnd)
+         << ",\"repins\":" << lane.repins
+         << ",\"discardedSlices\":" << lane.discardedSlices
+         << ",\"tolerantPlacement\":true";
+    if (lane.aesImplementation >= 0)
+        json << ",\"aesImplementation\":\"" << aes_implementation_name(lane.aesImplementation) << "\"";
+    json << ",\"elapsedSeconds\":" << lane.validSeconds
+         << ",\"error\":\"" << lane.error << "\"";
 }
 
 std::string run_multi_core(int workload, int warmupMs, int durationMs) {
@@ -280,9 +383,11 @@ std::string run_multi_core(int workload, int warmupMs, int durationMs) {
     std::atomic<uint64_t> total{0};
     std::atomic<int> ready{0};
     std::atomic<int> warmupReady{0};
-    std::atomic<int> pinOk{1};
+    std::atomic<int> placementEvents{0};
+    std::atomic<int> aesImplementation{-1};
     std::atomic<bool> beginWarmup{false};
     std::atomic<bool> beginMeasure{false};
+    std::vector<char> pinned(static_cast<size_t>(threads), 0);
     std::vector<int> observedCpus(static_cast<size_t>(threads), -1);
     std::vector<int> observedCpusEnd(static_cast<size_t>(threads), -1);
     std::vector<Clock::time_point> workerStarts(static_cast<size_t>(threads));
@@ -293,73 +398,109 @@ std::string run_multi_core(int workload, int warmupMs, int durationMs) {
     Clock::time_point end;
     const int warmup = clamp_warmup_ms(warmupMs);
     const int duration = clamp_duration_ms(durationMs);
+    const bool hard = plat_affinity_supported();
+
+    // A worker the OS moved is re-pinned at the next slice; its work still
+    // counts, because multi-core throughput is the total work the machine
+    // delivered in the measured window (same rule as the Linux runner).
+    auto runPlaced = [&](CpuSuiteWorkload& prepared, const LogicalCpu& cpu, Clock::time_point until) -> uint64_t {
+        uint64_t done = 0;
+        while (Clock::now() < until) {
+            done += prepared.runUntil(std::min(until, Clock::now() + std::chrono::milliseconds(kPlacementSliceMs)));
+            if (hard && !on_cpu(cpu.id)) {
+                placementEvents.fetch_add(1, std::memory_order_relaxed);
+                (void)plat_pin(cpu);
+            }
+        }
+        return done;
+    };
 
     for (int t = 0; t < threads; ++t) {
         pool.emplace_back([&, t]() {
             const size_t slot = static_cast<size_t>(t);
             plat_prepare_benchmark_thread();
-            if (plat_affinity_supported() && !plat_pin(cpus[slot]))
-                pinOk.store(0, std::memory_order_relaxed);
+            pinned[slot] = (!hard || plat_pin(cpus[slot])) ? 1 : 0;
             CpuSuiteWorkload prepared(workload, multi_core_seed(t));
+            if (workload == 2) aesImplementation.store(prepared.aesImplementation(), std::memory_order_relaxed);
             ready.fetch_add(1, std::memory_order_release);
             while (!beginWarmup.load(std::memory_order_acquire)) std::this_thread::yield();
-            (void)prepared.runUntil(warmupEnd);
+            if (!pinned[slot]) {
+                publish_sink(prepared.sink());
+                return;
+            }
+            (void)runPlaced(prepared, cpus[slot], warmupEnd);
             warmupReady.fetch_add(1, std::memory_order_release);
             while (!beginMeasure.load(std::memory_order_acquire)) std::this_thread::yield();
             observedCpus[slot] = plat_current_cpu(cpus);
             workerStarts[slot] = Clock::now();
-            total.fetch_add(prepared.runUntil(end), std::memory_order_relaxed);
+            total.fetch_add(runPlaced(prepared, cpus[slot], end), std::memory_order_relaxed);
             workerEnds[slot] = Clock::now();
             observedCpusEnd[slot] = plat_current_cpu(cpus);
+            publish_sink(prepared.sink());
         });
     }
     while (ready.load(std::memory_order_acquire) < threads) std::this_thread::yield();
+    std::vector<int> used, unavailable;
+    for (int t = 0; t < threads; ++t) {
+        if (pinned[static_cast<size_t>(t)]) used.push_back(t);
+        else unavailable.push_back(cpus[static_cast<size_t>(t)].id);
+    }
+    const int usedCount = static_cast<int>(used.size());
     warmupEnd = Clock::now() + std::chrono::milliseconds(warmup);
     beginWarmup.store(true, std::memory_order_release);
-    while (warmupReady.load(std::memory_order_acquire) < threads) std::this_thread::yield();
+    while (warmupReady.load(std::memory_order_acquire) < usedCount) std::this_thread::yield();
     end = Clock::now() + std::chrono::milliseconds(duration);
     beginMeasure.store(true, std::memory_order_release);
     for (auto& worker : pool) worker.join();
 
-    auto firstStart = workerStarts.front();
-    auto lastEnd = workerEnds.front();
-    for (int t = 1; t < threads; ++t) {
-        firstStart = std::min(firstStart, workerStarts[static_cast<size_t>(t)]);
-        lastEnd = std::max(lastEnd, workerEnds[static_cast<size_t>(t)]);
+    if (usedCount == 0)
+        return "{\"ok\":false,\"throughput\":0,\"affinityApplied\":false,\"threadsUsed\":0,"
+               "\"executionCpu\":-1,\"targetCpus\":[],\"executionCpus\":[],\"executionCpusEnd\":[],"
+               "\"error\":\"no_cpu_could_be_pinned\"}";
+
+    std::vector<int> targets, requested, startCpus, endCpus;
+    for (const auto& cpu : cpus) requested.push_back(cpu.id);
+    auto firstStart = workerStarts[static_cast<size_t>(used.front())];
+    auto lastEnd = workerEnds[static_cast<size_t>(used.front())];
+    for (int t : used) {
+        const size_t slot = static_cast<size_t>(t);
+        targets.push_back(cpus[slot].id);
+        startCpus.push_back(observedCpus[slot]);
+        endCpus.push_back(observedCpusEnd[slot]);
+        firstStart = std::min(firstStart, workerStarts[slot]);
+        lastEnd = std::max(lastEnd, workerEnds[slot]);
     }
     const double seconds = std::chrono::duration<double>(lastEnd - firstStart).count();
     const double throughput = seconds <= 0.0 ? 0.0 : static_cast<double>(total.load()) / seconds;
-    bool placementOk = pinOk.load() != 0;
-    if (plat_affinity_supported()) {
-        for (int t = 0; t < threads; ++t)
-            if (observedCpus[static_cast<size_t>(t)] != t || observedCpusEnd[static_cast<size_t>(t)] != t)
-                placementOk = false;
-    }
-    std::vector<int> targets;
-    for (const auto& cpu : cpus) targets.push_back(cpu.id);
 
     std::ostringstream json;
     json << std::fixed << std::setprecision(6)
-         << "{\"ok\":" << (placementOk && total.load() > 0 ? "true" : "false")
+         << "{\"ok\":" << (total.load() > 0 ? "true" : "false")
          << ",\"throughput\":" << throughput
-         << ",\"affinityApplied\":" << (plat_affinity_supported() && placementOk ? "true" : "false")
+         << ",\"affinityApplied\":" << (hard ? "true" : "false")
+         << ",\"tolerantPlacement\":true"
          << ",\"placement\":\"" << placement_mode() << "\""
-         << ",\"threadsUsed\":" << threads
+         << ",\"threadsUsed\":" << usedCount
+         << ",\"coresExpected\":" << threads
+         << ",\"partial\":" << (usedCount < threads ? "true" : "false")
+         << ",\"placementEvents\":" << placementEvents.load()
          << ",\"cpuListSource\":\"" << ins_platform() << "\""
          << ",\"warmupMs\":" << warmup
          << ",\"measuredDurationMs\":" << duration
-         << ",\"executionCpu\":" << observedCpus.front()
-         << ",\"targetCpus\":[";
-    write_list(json, targets);
-    json << "],\"executionCpus\":[";
-    write_list(json, observedCpus);
-    json << "],\"executionCpusEnd\":[";
-    write_list(json, observedCpusEnd);
-    json << "],\"requestedCpus\":[";
-    write_list(json, targets);
-    json << "],\"unavailableCpus\":[],\"degraded\":false,\"lostCpus\":[]"
-         << ",\"elapsedSeconds\":" << seconds
-         << ",\"error\":\"" << (placementOk ? "" : "placement_changed_during_workload") << "\"}";
+         << ",\"executionCpu\":" << startCpus.front()
+         << ",\"targetCpus\":";
+    append_list(json, targets);
+    json << ",\"requestedCpus\":";
+    append_list(json, requested);
+    json << ",\"unavailableCpus\":";
+    append_list(json, unavailable);
+    json << ",\"restrictedCpus\":[],\"executionCpus\":";
+    append_list(json, startCpus);
+    json << ",\"executionCpusEnd\":";
+    append_list(json, endCpus);
+    if (workload == 2 && aesImplementation.load() >= 0)
+        json << ",\"aesImplementation\":\"" << aes_implementation_name(aesImplementation.load()) << "\"";
+    json << ",\"elapsedSeconds\":" << seconds << "}";
     return json.str();
 }
 
@@ -385,38 +526,21 @@ std::string run_single_core(int workload, int targetCpu, int warmupMs, int durat
     const int duration = clamp_duration_ms(durationMs);
     const bool wantPin = plat_affinity_supported() && targetCpu >= 0;
     bool pinned = false;
-    uint64_t units = 0;
-    double seconds = 0.0;
-    int cpuStart = -1, cpuEnd = -1;
+    PortableLane lane;
     on_benchmark_thread(targetCpu, pinned, [&]() {
-        if (wantPin && !pinned) return;
-        CpuSuiteWorkload prepared(workload, kSingleCoreSeed);
-        (void)prepared.runUntil(Clock::now() + std::chrono::milliseconds(warmup));
-        cpuStart = plat_current_cpu(cpu_list());
-        const auto start = Clock::now();
-        units = prepared.runUntil(start + std::chrono::milliseconds(duration));
-        seconds = std::chrono::duration<double>(Clock::now() - start).count();
-        cpuEnd = plat_current_cpu(cpu_list());
+        if (wantPin && !pinned) {
+            lane.error = "exclusive_affinity_not_obtained";
+            return;
+        }
+        lane = portable_single_core_lane(workload, wantPin ? targetCpu : -1, warmup, duration,
+                                         nullptr, nullptr, nullptr);
     });
-    const bool placementOk = !wantPin || (pinned && cpuStart == targetCpu && cpuEnd == targetCpu);
-    const double throughput = seconds > 0.0 ? static_cast<double>(units) / seconds : 0.0;
-    const char* error = (wantPin && !pinned) ? "exclusive_affinity_not_obtained"
-                      : (!placementOk ? "placement_changed_during_workload" : "");
     std::ostringstream json;
-    json << std::fixed << std::setprecision(6)
-         << "{\"ok\":" << (placementOk && units > 0 ? "true" : "false")
-         << ",\"throughput\":" << throughput
-         << ",\"affinityApplied\":" << (wantPin && placementOk ? "true" : "false")
-         << ",\"placement\":\"" << placement_mode() << "\""
-         << ",\"threadsUsed\":1"
-         << ",\"targetCpus\":[" << (targetCpu >= 0 ? std::to_string(targetCpu) : "") << "]"
-         << ",\"executionCpu\":" << cpuStart
-         << ",\"executionCpus\":[" << (cpuStart >= 0 ? std::to_string(cpuStart) : "") << "]"
-         << ",\"executionCpusEnd\":[" << (cpuEnd >= 0 ? std::to_string(cpuEnd) : "") << "]"
+    json << "{\"targetCpus\":" << cpu_list_json(targetCpu)
          << ",\"warmupMs\":" << warmup
-         << ",\"measuredDurationMs\":" << duration
-         << ",\"elapsedSeconds\":" << seconds
-         << ",\"error\":\"" << error << "\"}";
+         << ",\"measuredDurationMs\":" << duration;
+    append_portable_lane(json, lane, wantPin);
+    json << "}";
     return json.str();
 }
 
@@ -479,29 +603,12 @@ static std::string impl_runSingleCoreSuite(int targetCpu, int warmupMs, int dura
     bool allOk = true;
     bool cancelled = false;
 
-    auto cancelRequested = [&]() {
-        if (g_cancelSingleCoreSuite.load(std::memory_order_acquire)) cancelled = true;
-        return cancelled;
-    };
-    // Run until `end` in 20 ms slices, publishing progress and honoring cancel.
-    auto timedRun = [&](CpuSuiteWorkload& w, Clock::time_point end, int base, int span) {
-        uint64_t units = 0;
-        const auto start = Clock::now();
-        const double total = std::max(1.0, std::chrono::duration<double, std::milli>(end - start).count());
-        while (Clock::now() < end && !cancelRequested()) {
-            units += w.runUntil(std::min(end, Clock::now() + std::chrono::milliseconds(20)));
-            const double done = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            g_singleCoreSuiteProgressPermille.store(
-                base + static_cast<int>(span * std::clamp(done / total, 0.0, 1.0)), std::memory_order_release);
-        }
-        return units;
-    };
-
     on_benchmark_thread(targetCpu, pinned, [&]() {
         json << "{\"targetCpu\":" << targetCpu
              << ",\"threadsUsed\":1"
              << ",\"placement\":\"" << placement_mode() << "\""
              << ",\"cpuListSource\":\"" << ins_platform() << "\""
+             << ",\"tolerantPlacement\":true"
              << ",\"results\":[";
         const bool pinFailed = wantPin && !pinned;
         for (int id = 0; id < kCpuSuiteWorkloadCount; ++id) {
@@ -510,48 +617,38 @@ static std::string impl_runSingleCoreSuite(int targetCpu, int warmupMs, int dura
             const bool hasCooldown = id < kCpuSuiteWorkloadCount - 1 && cooldown > 0;
             const int span = hasCooldown ? 900 : 1000;
             const int warmSpan = (warmup * span) / std::max(1, warmup + duration);
-            uint64_t units = 0;
-            double seconds = 0.0;
-            int cpuStart = -1, cpuEnd = -1;
-            const char* error = "";
-            if (pinFailed) error = "exclusive_affinity_not_obtained";
-            else if (!allOk || cancelled) error = cancelled ? "cancelled" : "skipped_after_failure";
+            PortableLane lane;
+            if (pinFailed) lane.error = "exclusive_affinity_not_obtained";
+            else if (!allOk || cancelled) lane.error = cancelled ? "cancelled" : "not_run_after_lane_failure";
             else {
-                CpuSuiteWorkload prepared(id, suite_lane_seed(id));
-                (void)timedRun(prepared, Clock::now() + std::chrono::milliseconds(warmup), base, warmSpan);
-                cpuStart = plat_current_cpu(cpu_list());
-                const auto start = Clock::now();
-                units = timedRun(prepared, start + std::chrono::milliseconds(duration), base + warmSpan, span - warmSpan);
-                seconds = std::chrono::duration<double>(Clock::now() - start).count();
-                cpuEnd = plat_current_cpu(cpu_list());
-                if (cancelled) error = "cancelled";
-                else if (wantPin && (cpuStart != targetCpu || cpuEnd != targetCpu))
-                    error = "placement_changed_during_workload";
+                lane = portable_single_core_lane(
+                    id, wantPin ? targetCpu : -1, warmup, duration, &g_cancelSingleCoreSuite,
+                    [&](double f) {
+                        g_singleCoreSuiteProgressPermille.store(base + static_cast<int>(warmSpan * f),
+                                                                std::memory_order_release);
+                    },
+                    [&](double f) {
+                        g_singleCoreSuiteProgressPermille.store(base + warmSpan + static_cast<int>((span - warmSpan) * f),
+                                                                std::memory_order_release);
+                    });
+                if (lane.cancelled) cancelled = true;
             }
-            const bool ok = error[0] == '\0' && units > 0 && seconds > 0.0;
-            if (!ok) allOk = false;
-            json << std::fixed << std::setprecision(6)
-                 << "{\"workloadId\":" << id
-                 << ",\"ok\":" << (ok ? "true" : "false")
-                 << ",\"throughput\":" << (seconds > 0.0 ? static_cast<double>(units) / seconds : 0.0)
-                 << ",\"affinityApplied\":" << (ok && wantPin ? "true" : "false")
-                 << ",\"threadsUsed\":1"
-                 << ",\"executionCpu\":" << cpuStart
-                 << ",\"executionCpus\":[" << (cpuStart >= 0 ? std::to_string(cpuStart) : "") << "]"
-                 << ",\"executionCpusEnd\":[" << (cpuEnd >= 0 ? std::to_string(cpuEnd) : "") << "]"
-                 << ",\"elapsedSeconds\":" << seconds
-                 << ",\"error\":\"" << error << "\"}";
-            if (ok && hasCooldown) {
+            if (!lane.ok) allOk = false;
+            json << "{\"workloadId\":" << id;
+            append_portable_lane(json, lane, wantPin);
+            json << "}";
+            if (lane.ok && hasCooldown) {
                 const auto cooldownStart = Clock::now();
                 const auto cooldownEnd = cooldownStart + std::chrono::milliseconds(cooldown);
-                while (Clock::now() < cooldownEnd && !cancelRequested()) {
+                while (Clock::now() < cooldownEnd) {
+                    if (g_cancelSingleCoreSuite.load(std::memory_order_acquire)) { cancelled = true; break; }
                     const double f = std::chrono::duration<double, std::milli>(Clock::now() - cooldownStart).count() / cooldown;
                     g_singleCoreSuiteProgressPermille.store(base + 900 + static_cast<int>(100.0 * std::clamp(f, 0.0, 1.0)),
                                                             std::memory_order_release);
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));
                 }
             }
-            if (ok) g_singleCoreSuiteProgressPermille.store(base + 1000, std::memory_order_release);
+            if (lane.ok && !cancelled) g_singleCoreSuiteProgressPermille.store(base + 1000, std::memory_order_release);
         }
         json << "],\"cancelled\":" << (cancelled ? "true" : "false")
              << ",\"ok\":" << (allOk && !cancelled ? "true" : "false") << "}";
@@ -585,6 +682,7 @@ static std::string impl_profileCore(int cpu, int warmupMs, int sampleMs, int rep
             }
             std::sort(samples.begin(), samples.end());
             rates[k] = samples.empty() ? 0.0 : samples[samples.size() / 2];
+            publish_sink(w.sink());
         }
         cpuEnd = plat_current_cpu(cpu_list());
     });
@@ -622,7 +720,8 @@ static std::string impl_profileAllPossibleCores(int warmupMs, int sampleMs, int 
     return json.str();
 }
 
-static std::string impl_runMemoryWorkload(int kernel, int requestedThreads, int durationMs, int targetCpu, long long requestedBytes) {
+static std::string impl_runMemoryWorkload(int kernel, int requestedThreads, int durationMs, int targetCpu,
+                                          long long requestedBytes, bool perThreadArrays) {
     const auto& cpus = cpu_list();
     if (memory_bytes_per_element(kernel) == 0) return "{\"ok\":false,\"error\":\"invalid_kernel\"}";
     if (single_target_invalid(targetCpu)) return "{\"ok\":false,\"error\":\"target_cpu_restricted\"}";
@@ -630,48 +729,72 @@ static std::string impl_runMemoryWorkload(int kernel, int requestedThreads, int 
         : std::max(1, std::min(requestedThreads, static_cast<int>(cpus.size())));
     const uint64_t arrayBytes = clamp_memory_array_bytes(requestedBytes > 0 ? static_cast<uint64_t>(requestedBytes) : 0ULL);
     const size_t elements = static_cast<size_t>(arrayBytes / sizeof(float));
-    const uint64_t totalBytes = arrayBytes * 3ULL;
-    if (elements < static_cast<size_t>(threadCount) * 64ULL) return "{\"ok\":false,\"error\":\"invalid_working_set\"}";
-    float* a = static_cast<float*>(plat_aligned_alloc(static_cast<size_t>(totalBytes)));
-    if (!a) return "{\"ok\":false,\"error\":\"allocation_failed\"}";
-    float* b = a + elements;
-    float* c = b + elements;
-    init_memory_arrays(a, b, c, elements);
-    execute_memory_kernel(kernel, a, b, c, 0, elements);
+    const uint64_t setBytes = arrayBytes * 3ULL;
+    if (!perThreadArrays && elements < static_cast<size_t>(threadCount) * 64ULL)
+        return "{\"ok\":false,\"error\":\"invalid_working_set\"}";
+
+    // Shared mode (large-array STREAM): one set of arrays split between the
+    // workers. Per-thread mode (cache sweep): every worker owns a private set
+    // of arrays of the requested size.
+    float* shared = nullptr;
+    if (!perThreadArrays) {
+        shared = static_cast<float*>(plat_aligned_alloc(static_cast<size_t>(setBytes)));
+        if (!shared) return "{\"ok\":false,\"error\":\"allocation_failed\"}";
+        init_memory_arrays(shared, shared + elements, shared + 2 * elements, elements);
+        execute_memory_kernel(kernel, shared, shared + elements, shared + 2 * elements, 0, elements);
+    }
 
     std::atomic<int> ready{0};
     std::atomic<bool> go{false};
     std::atomic<int> pinOk{1};
+    std::atomic<bool> allocationFailed{false};
     std::atomic<uint64_t> totalLogical{0};
     std::vector<int> observed(static_cast<size_t>(threadCount), -1), observedEnd(static_cast<size_t>(threadCount), -1);
     std::vector<Clock::time_point> starts(static_cast<size_t>(threadCount)), ends(static_cast<size_t>(threadCount));
     std::vector<std::thread> workers;
     Clock::time_point benchmarkEnd;
     for (int worker = 0; worker < threadCount; ++worker) {
-        size_t begin = 0, finish = 0;
-        memory_worker_range(elements, threadCount, worker, begin, finish);
         const int cpuId = targetCpu >= 0 ? targetCpu : cpus[static_cast<size_t>(worker)].id;
-        workers.emplace_back([&, worker, begin, finish, cpuId]() {
+        workers.emplace_back([&, worker, cpuId]() {
             const size_t slot = static_cast<size_t>(worker);
             plat_prepare_benchmark_thread();
             if (plat_affinity_supported()) {
                 const LogicalCpu* cpu = find_cpu(cpuId);
                 if (!cpu || !plat_pin(*cpu)) pinOk.store(0, std::memory_order_relaxed);
             }
+            float* local = nullptr;
+            float* a = shared;
+            size_t begin = 0, finish = elements;
+            if (perThreadArrays) {
+                // First touch on the worker's own CPU.
+                local = static_cast<float*>(plat_aligned_alloc(static_cast<size_t>(setBytes)));
+                if (!local) allocationFailed.store(true, std::memory_order_release);
+                else {
+                    init_memory_arrays(local, local + elements, local + 2 * elements, elements);
+                    execute_memory_kernel(kernel, local, local + elements, local + 2 * elements, 0, elements);
+                }
+                a = local;
+            } else {
+                memory_worker_range(elements, threadCount, worker, begin, finish);
+            }
             observed[slot] = plat_current_cpu(cpus);
             ready.fetch_add(1, std::memory_order_release);
             while (!go.load(std::memory_order_acquire)) std::this_thread::yield();
             starts[slot] = Clock::now();
-            totalLogical.fetch_add(run_memory_worker(kernel, a, b, c, begin, finish, benchmarkEnd), std::memory_order_relaxed);
+            if (a && !allocationFailed.load(std::memory_order_acquire))
+                totalLogical.fetch_add(stream_until(kernel, a, a + elements, a + 2 * elements, begin, finish, benchmarkEnd),
+                                       std::memory_order_relaxed);
             observedEnd[slot] = plat_current_cpu(cpus);
             ends[slot] = Clock::now();
+            if (local) plat_aligned_free(local);
         });
     }
     while (ready.load(std::memory_order_acquire) < threadCount) std::this_thread::yield();
     benchmarkEnd = Clock::now() + std::chrono::milliseconds(std::max(kMinMemoryDurationMs, durationMs));
     go.store(true, std::memory_order_release);
     for (auto& w : workers) w.join();
-    plat_aligned_free(a);
+    if (shared) plat_aligned_free(shared);
+    if (allocationFailed.load()) return "{\"ok\":false,\"error\":\"allocation_failed\"}";
 
     auto firstStart = starts.front();
     auto lastEnd = ends.front();
@@ -681,6 +804,7 @@ static std::string impl_runMemoryWorkload(int kernel, int requestedThreads, int 
     }
     const double elapsed = std::chrono::duration<double>(lastEnd - firstStart).count();
     const uint64_t logical = totalLogical.load();
+    const uint64_t workingSet = setBytes * (perThreadArrays ? static_cast<uint64_t>(threadCount) : 1ULL);
     std::ostringstream json;
     json << std::fixed << std::setprecision(6)
          << "{\"ok\":true"
@@ -689,15 +813,51 @@ static std::string impl_runMemoryWorkload(int kernel, int requestedThreads, int 
          << ",\"logicalBytes\":" << logical
          << ",\"elapsedSeconds\":" << elapsed
          << ",\"arrayBytes\":" << arrayBytes
-         << ",\"totalWorkingSetBytes\":" << totalBytes
+         << ",\"totalWorkingSetBytes\":" << workingSet
+         << ",\"perThreadArrays\":" << (perThreadArrays ? "true" : "false")
          << ",\"threadsUsed\":" << threadCount
+         << ",\"coresExpected\":" << threadCount
          << ",\"affinityApplied\":" << (plat_affinity_supported() && pinOk.load() ? "true" : "false")
          << ",\"placement\":\"" << placement_mode() << "\""
          << ",\"executionCpu\":" << observed.front()
-         << ",\"executionCpus\":[";
-    write_list(json, observed);
-    json << "],\"executionCpusEnd\":[";
-    write_list(json, observedEnd);
-    json << "]}";
+         << ",\"executionCpus\":";
+    append_list(json, observed);
+    json << ",\"executionCpusEnd\":";
+    append_list(json, observedEnd);
+    json << ",\"unavailableCpus\":[],\"restrictedCpus\":[]}";
     return json.str();
+}
+
+static std::string impl_runLatencyPoint(int targetCpu, long long requestedBytes) {
+    if (single_target_invalid(targetCpu)) return "{\"ok\":false,\"error\":\"target_cpu_restricted\"}";
+    const uint64_t bytes = clamp_latency_bytes(requestedBytes > 0 ? static_cast<uint64_t>(requestedBytes) : 0ULL);
+    const bool wantPin = plat_affinity_supported() && targetCpu >= 0;
+    bool pinned = false;
+    std::string result;
+    on_benchmark_thread(targetCpu, pinned, [&]() {
+        if (wantPin && !pinned) {
+            result = "{\"ok\":false,\"error\":\"target_cpu_restricted\"}";
+            return;
+        }
+        char* base = static_cast<char*>(plat_aligned_alloc(static_cast<size_t>(bytes)));
+        uint32_t* order = static_cast<uint32_t*>(
+            plat_aligned_alloc(static_cast<size_t>(bytes / kLatencyLineBytes) * sizeof(uint32_t)));
+        if (!base || !order) {
+            if (base) plat_aligned_free(base);
+            if (order) plat_aligned_free(order);
+            result = "{\"ok\":false,\"error\":\"allocation_failed\"}";
+            return;
+        }
+        build_latency_chain(base, bytes, order);
+        plat_aligned_free(order);
+        const LogicalCpu* target = wantPin ? find_cpu(targetCpu) : nullptr;
+        const LatencyMeasurement m = measure_latency_chain(base, bytes,
+            [&]() { return !wantPin || on_cpu(targetCpu); },
+            [&]() { return target && plat_pin(*target); });
+        plat_aligned_free(base);
+        const int cpu = wantPin ? targetCpu : plat_current_cpu(cpu_list());
+        result = m.ok ? latency_result_json(m, bytes, cpu, wantPin, false, placement_mode())
+                      : "{\"ok\":false,\"error\":\"placement_unstable\"}";
+    });
+    return result;
 }

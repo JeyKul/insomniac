@@ -1,4 +1,36 @@
-# Insomniac 0.9.0 — implementation validation
+# Insomniac 0.9.3b — implementation validation
+
+## Completed for 0.9.3b
+
+**Android build.** `assembleDebug` with Gradle 8.9, AGP 8.7.3, Kotlin 2.0.21, NDK 27.0.12077973, CMake 3.22.1 (the 0.9.0 toolchain) succeeded on the first attempt, with no new Kotlin or native warnings. APK: `dev.nightshot.throughputbench`, versionCode 20, versionName 0.9.3b, minSdk 24, targetSdk 28, ABIs arm64-v8a / armeabi-v7a / x86_64. The native library no longer lists `libz.so` as NEEDED, exports 11 JNI functions, imports only base `LIBC` symbols (no post-API-24 symbol versions) and contains AESE/AESMC code on arm64 (243 instructions) and armeabi-v7a (135), and AESENC on x86_64. On armeabi-v7a, `aes_armv8.cpp` alone is compiled with `-march=armv8-a -mfpu=crypto-neon-fp-armv8` and is reached only when HWCAP2_AES is set.
+
+**Native compilation.** `benchmark_engine.cpp` builds with Clang 18 and GCC 13 (`-std=c++17 -O3 -fno-exceptions -Wall -Wextra`) with no warnings, both with and without the hardware AES sources.
+
+**Equivalence with 0.9.0** (separate harness compiled against the 0.9.0 and 0.9.3b engines):
+- Route planner: identical min-cost-flow results for seeds 1, 2, 17, 123 and 99991 across four consecutive solves each, on x86-64, arm64 and 32-bit ARM.
+- Compression: the reused-stream `deflateReset` path produces output byte-identical to one-shot `compress2` at level 9 with the bundled zlib 1.3.1. That output also matches host system zlib 1.3 for the workload's input (426,910 bytes).
+- AES-256 CTR: the 0.9.3b software path reproduces the 0.9.0 ciphertext exactly. Hardware paths (AES-NI, ARMv8 CE on AArch64 and AArch32) match the software path for 1-100 blocks, multi-lane tails and a counter that wraps 2^64, and pass FIPS-197 C.3 through the CTR dispatcher. Under QEMU, Cortex-A15 and Cortex-A7 (no crypto) select the software path, and Cortex-A53/A57/max select ARMv8 CE.
+
+**Smoke harness** (`tests/native_workload_smoke.cpp`, updated): passes on x86-64, on arm64 under qemu-aarch64, and on 32-bit ARM under qemu-arm with both crypto and non-crypto CPU models. New coverage includes the hardware AES dispatcher, multi-core over present CPUs (not partial when all are online), per-thread cache arrays with the correct working-set report, single-core memory placement, and latency separating a 16 KiB chain from a 64 MiB chain (x86 host: 1.3 ns vs 171 ns).
+
+**Real CPU hotplug and cpuset tests** were run on a Linux 6.18 VM kernel as root, by writing `/sys/devices/system/cpu/cpuN/online` and using a cgroup v1 cpuset (`tests/hotplug_sim.cpp`, kept outside the app). The same scenarios were run against 0.9.0:
+
+| Scenario | 0.9.0 | 0.9.3b |
+|---|---|---|
+| Single-core target offline, comes online after 600 ms | suite fails (EINVAL, no wake) | woken and pinned after ~635 ms; 3 light helper threads added during the wait; all lanes valid |
+| Target unplugged twice during the suite (700 ms and 300 ms) | suite aborts after lane 1 | all 10 lanes valid; 2 slices discarded, 2 re-pins |
+| One CPU offline for the whole multi-core run | workload fails | runs on 3 of 4 CPUs, marked partial, offline CPU listed |
+| One CPU offline, back after 400 ms | fixed 2.5 s activation | activation ends at ~435 ms; full run |
+| CPU unplugged for 500 ms mid multi-core run | ok | ok; 24-25 placement events, workers end on their CPUs |
+| App cpuset limited to CPUs 0-2 | multi-core fails; single-core on CPU 3 reports a generic error | multi-core runs on 0-2 with CPU 3 reported restricted after ~330 ms; single-core on 3 reports `cpu_restricted_by_cpuset`; memory and prebench consistent |
+
+## Not completed for 0.9.3b
+
+- No handset run. Compose UI changes (single-core target line, partial-run notice, latency sweep screens, keep-screen-on) were compiled but not exercised at runtime. Android-specific hotplug drivers (mpdecision, msm_hotplug, core_ctl) were emulated by sysfs writes, not run.
+- The APK built here is signed with this build machine's debug key. Installing it over a build signed with another key requires uninstalling first, which clears local history. Building the source in Android Studio with your own key upgrades in place.
+- 16 KB ELF alignment is still not addressed (a 1.0.0 gate, as before).
+
+# Insomniac 0.9.0 — implementation validation (previous release)
 
 ## Completed in the current development environment
 
