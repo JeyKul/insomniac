@@ -1,8 +1,0 @@
-{
-  "token_file": "~/.config/insomniac-bot/token",
-  "cli": "~/Projects/insomniac/build/cli/insomniac",
-  "results_repo": "~/Projects/insomniac-results",
-  "site_url": "https://jeykul.github.io/insomniac-results",
-  "push": true,
-  "allow_debug": false
-}
