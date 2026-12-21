@@ -1,9 +1,10 @@
-# Insomniac 0.9.0 Beta
+# Insomniac 0.9.7 Beta
 
-Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.0 is the first beta release and introduces a complete Jetpack Compose / Material 3 interface while retaining the existing native C++17 benchmark engine and the Nokia 8 Snapdragon 835 scoring reference introduced in 0.8.1.
+Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.5c re-bases the scores on the Nokia 8 measured with the 0.9.3b engine and weights the overall score by section (Integer 48%, Floating Point 48%, Crypto 4%). Version 0.9.3b was a corrective engine release on top of the 0.9.0 beta: hotplug-safe core activation and pinning, a single-core target chosen from the startup profile, keep-screen-on during runs, a bundled zlib, hardware AES where the CPU has it, allocation-free route planning, a finer cache sweep and a new memory latency sweep. Score Builder is unchanged. See `CHANGELOG.md` for the full list.
 
 ## Highlights
 
+- Local leaderboard (0.9.7): Single Core and Multi Core tabs on the results screen with reference devices, tap-to-expand category scores and an in-app Compare screen. Reference data: `app/src/main/assets/leaderboard.json`.
 - Material 3 interface with a red/orange Insomniac identity, light/dark palettes, and Android 12+ dynamic tonal surfaces.
 - Clean user-facing benchmark screens. Affinity masks, worker diagnostics and internal pinning details are kept out of the standard result presentation; device details remain available in Phone Info and experimental tools remain under Developer settings.
 - Expandable Single Core and Multi Core score panels, followed by category scores and individual workload throughput.
@@ -14,22 +15,32 @@ Insomniac is a native Android CPU-throughput and memory benchmark. Version 0.9.0
 
 ## Scoring
 
-The 0.8.1 Nokia 8 calibration is retained. Each workload is normalized against its own Nokia 8 Multi-Core reference throughput:
+The 0.9.5 Nokia 8 calibration (`TB-9.5-NOKIA8-SD835`) uses the Nokia 8 Multi-Core throughput measured with the 0.9.3b engine. Each workload is normalized against its own Nokia 8 Multi-Core reference throughput:
 
 ```text
 workload score = 800 × measured throughput / Nokia 8 reference throughput
 ```
 
-The Single-Core and Multi-Core aggregate scores are the geometric mean of their ten workload scores. The reference Multi-Core aggregate is 800; the derived reference Single-Core aggregate is approximately 203.85 (displayed as 204).
+The Single-Core and Multi-Core aggregate scores are a weighted geometric mean of three section scores. Each section score is the geometric mean of its workloads:
+
+- **Integer, 48%:** video encoding, min-cost route planning, discrete-event network simulation, high-compression data pipeline. Video counts as integer because its kernel is integer motion search and quantisation.
+- **Floating Point, 48%:** ray tracing, molecular dynamics, FP32 lattice fluid, tensor-field evolution, finite-element tomography solver.
+- **Crypto, 4%:** AES-256 CTR.
+
+```text
+aggregate = exp( 0.48 × ln(Integer) + 0.48 × ln(FP) + 0.04 × ln(Crypto) )
+```
+
+The reference Multi-Core aggregate is 800; the derived reference Single-Core aggregate is approximately 192. The category lanes on the results screen stay unweighted, with Video / Media shown on its own. Runs saved by versions before 0.9.5 keep their equal-weight aggregate.
 
 Category scores are geometric means of their member workload scores:
 
 - **Integer:** min-cost route planning, discrete-event network simulation, high-compression data pipeline.
 - **Floating Point:** ray tracing, molecular dynamics, FP32 lattice fluid, tensor-field evolution, finite-element tomography solver.
-- **Crypto:** AES-256 CTR.
+- **Crypto:** AES-256 CTR (ARMv8 Crypto Extensions or AES-NI when the CPU has them, portable T-table software AES otherwise; the result row names the implementation).
 - **Video / Media:** video encoding.
 
-Memory measurements remain independent and uncalibrated. The CPU workload suite is inspired by SPEC CPU2017 application classes but is not SPEC-compliant and must not be presented as an official SPEC score.
+Because AES now uses the CPU's AES instructions where they exist, ARMv8 devices with the crypto extensions score much higher on that workload than in 0.9.0, and this raises their aggregates accordingly; ARMv7 devices keep the software path. Memory measurements remain independent and uncalibrated. The CPU workload suite is inspired by SPEC CPU2017 application classes but is not SPEC-compliant and must not be presented as an official SPEC score.
 
 ## Score Builder
 
@@ -40,10 +51,10 @@ When all twenty workload/mode combinations are present, Insomniac can create an 
 ## Compatibility
 
 - Application ID: `dev.nightshot.throughputbench` (kept for in-place upgrades and history compatibility).
-- Version: `0.9.0` (version code 19).
-- Minimum Android API: 24.
+- Version: `0.9.7` (version code 24). Baseline `TB-9.5-NOKIA8-SD835` (Nokia 8 = 800 Multi-Core, about 192 Single-Core).
+- Minimum Android API: 24 (Android 7.0 Nougat). Target SDK: 28 (unchanged).
 - Compile SDK: 35.
-- The 0.9.0 package retains the existing ABI filters and NDK/CMake configuration from 0.8.1.
+- ABI filters, NDK 27.0.12077973 and CMake 3.22.1 are unchanged. The native library no longer links the system `libz.so`; zlib 1.3.1 is bundled in `app/src/main/cpp/third_party/zlib` (zlib license).
 
 The 16 KB ELF page-size compatibility warning shown on newer Android versions is not claimed as resolved by this release. Proper 16 KB native ELF and APK alignment is a release gate for 1.0.0.
 
@@ -73,7 +84,7 @@ Do not uninstall the existing app before upgrading.
 
 ## Validation
 
-The native smoke harness passes under GCC and Clang on host Linux, including all ten CPU workload paths, single-core suite affinity/progress/cancellation, multi-core placement, startup profiling, memory execution and AES known-answer validation. These are host-native checks only. The Android Gradle/Compose build, APK packaging, Android ARM compilation and handset tests still need to be completed in an Android development environment.
+0.9.3b was built with Gradle 8.9 / AGP 8.7.3 / NDK 27 into a debug APK. The native smoke harness passes on x86-64 (GCC and Clang), arm64 and 32-bit ARM (under QEMU, with and without crypto extensions), and real CPU hotplug and cpuset tests were run on a Linux kernel. Handset tests are still required; see `VALIDATION.md`.
 
 See `BENCHMARKS.md` for workload design and metric interpretation, `TESTING.md` for the device acceptance plan, `VALIDATION.md` for completed checks and limitations, and `CHANGELOG.md` for release history.
 

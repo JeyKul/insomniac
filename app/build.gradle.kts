@@ -20,8 +20,8 @@ android {
         applicationId = "dev.nightshot.throughputbench"
         minSdk = 24
         targetSdk = 28
-        versionCode = 19
-        versionName = "0.9.0"
+        versionCode = 24
+        versionName = "0.9.7"
 
         buildConfigField("String", "BUILD_DATE_UTC", "\"${Instant.now()}\"")
         buildConfigField("String", "ANDROID_GRADLE_PLUGIN_VERSION", "\"8.7.3\"")

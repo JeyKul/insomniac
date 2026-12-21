@@ -1,0 +1,33 @@
+{
+  "scoreVersion": "TB-9.5-NOKIA8-SD835",
+  "note": "soc is shown as a small line under the device name. Insomniac 0.9.5c runs at stock frequencies, supplied by the developer. Section keys: integer = Integer category (route, network, compression), fp = Floating Point, crypto = AES-256 CTR, media = Video / Media. overall = weighted aggregate as shown by the app.",
+  "devices": [
+    { "name": "Samsung Galaxy S3", "soc": "Exynos 4412",
+      "single": { "overall": 29,   "integer": 41,  "fp": 39,   "crypto": 1.2, "media": 10 },
+      "multi":  { "overall": 93,   "integer": 155, "fp": 98,   "crypto": 4.9, "media": 41 } },
+    { "name": "Samsung Galaxy S5", "soc": "Snapdragon 801 (MSM8974AC)",
+      "single": { "overall": 66,   "integer": 81,  "fp": 95,   "crypto": 4.0, "media": 20 },
+      "multi":  { "overall": 234,  "integer": 312, "fp": 308,  "crypto": 16,  "media": 80 } },
+    { "name": "Honor 9 Lite", "soc": "Kirin 659",
+      "single": { "overall": 84,   "integer": 99,  "fp": 76,   "crypto": 99,  "media": 70 },
+      "multi":  { "overall": 446,  "integer": 553, "fp": 367,  "crypto": 623, "media": 458 } },
+    { "name": "Samsung Galaxy S6 Edge+", "soc": "Exynos 7420",
+      "single": { "overall": 144,  "integer": 116, "fp": 179,  "crypto": 128, "media": 125 },
+      "multi":  { "overall": 635,  "integer": 623, "fp": 641,  "crypto": 600, "media": 657 } },
+    { "name": "Samsung Galaxy Tab A7 (2020)", "soc": "Snapdragon 662",
+      "single": { "overall": 158,  "integer": 113, "fp": 219,  "crypto": 114, "media": 130 },
+      "multi":  { "overall": 635,  "integer": 691, "fp": 574,  "crypto": 721, "media": 707 } },
+    { "name": "Samsung Galaxy S7 Edge", "soc": "Exynos 8890",
+      "single": { "overall": 184,  "integer": 133, "fp": 258,  "crypto": 92,  "media": 156 },
+      "multi":  { "overall": 791,  "integer": 717, "fp": 876,  "crypto": 559, "media": 792 } },
+    { "name": "HMD Nokia 8", "soc": "Snapdragon 835",
+      "single": { "overall": 192,  "integer": 135, "fp": 274,  "crypto": 135, "media": 153 },
+      "multi":  { "overall": 809,  "integer": 820, "fp": 801,  "crypto": 809, "media": 808 } },
+    { "name": "Samsung Galaxy S8", "soc": "Exynos 8895",
+      "single": { "overall": 203,  "integer": 141, "fp": 301,  "crypto": 93,  "media": 160 },
+      "multi":  { "overall": 854,  "integer": 761, "fp": 967,  "crypto": 600, "media": 827 } },
+    { "name": "Samsung Galaxy Note 9", "soc": "Exynos 9810",
+      "single": { "overall": 269,  "integer": 149, "fp": 488,  "crypto": 165, "media": 173 },
+      "multi":  { "overall": 1193, "integer": 845, "fp": 1696, "crypto": 955, "media": 884 } }
+  ]
+}

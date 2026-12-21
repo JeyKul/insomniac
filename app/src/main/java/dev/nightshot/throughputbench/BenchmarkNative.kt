@@ -18,11 +18,21 @@ object BenchmarkNative {
         activationMs: Int
     ): String
 
+    /**
+     * STREAM-style memory kernel. [perThreadArrays] = true gives every worker a
+     * private set of three arrays of [arrayBytes] each (cache sweep: same
+     * per-core footprint in single- and multi-core runs); false splits one set
+     * of arrays between the workers (large-array bandwidth).
+     */
     external fun runMemoryWorkload(
         kernel: Int,
         threads: Int,
         durationMs: Int,
         targetCpu: Int,
-        arrayBytes: Long
+        arrayBytes: Long,
+        perThreadArrays: Boolean
     ): String
+
+    /** Dependent random pointer-chase latency over [bytes] on [targetCpu]. */
+    external fun runLatencyPoint(targetCpu: Int, bytes: Long): String
 }
