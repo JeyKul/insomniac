@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — OpenGL ES 3.0 / OpenGL 3.3
+## 0.9.7-alpha.3 — OpenGL ES 3.0 / OpenGL 3.3
 
 - Third GPU API, selectable everywhere: OpenGL ES 3.0 on Android, OpenGL 3.3 core on desktops, for GPUs and drivers without ES 3.1 / GL 4.3 (Galaxy S4/S5, Note 3, Nexus 5, older PCs). Same shader sources; the scene's bloom and sun shafts run as fragment passes generated from the compute shaders (frame 300 matches Vulkan, PSNR 50 dB). The compute test needs compute shaders and is reported as not supported; the GPU score of the other five tests carries its own score version `GPU-0.2-GL3`.
 - Float render targets are detected by trying them, not only by extension strings (some ES 3.0 drivers support them unadvertised). Without packed-float support the scene renders in RGBA16F, as on Vulkan.
