@@ -105,7 +105,7 @@ std::string fmt(const char* f, double v) {
 // Protocol on stdout, one UTF-8 line per event, tab-separated:
 //   STATUS <text> | PROGRESS <0..1000> | ROW <phase> <name> <throughput> <score> <note>
 //   SCORE <phase> <value> | LOG <path> | DONE <valid 0/1> | CANCELLED
-//   GPUDEV <index> <name> <type> <default 0/1>   (--worker gpu-info only)
+//   GPUDEV <api> <index> <label> <default 0/1>   (--worker gpu-info only)
 
 HANDLE g_out = INVALID_HANDLE_VALUE;
 HANDLE g_log = INVALID_HANDLE_VALUE;
@@ -251,12 +251,12 @@ int run_worker(int argc, wchar_t** argv) {
 #ifdef INS_HAVE_GPU
     if (argc > 2 && std::wcscmp(argv[2], L"gpu-info") == 0) {
         // Startup probe for the device list: no run log. Loading the Vulkan
-        // driver happens here so a broken driver cannot take the GUI down.
-        const insfe::GpuInfo info = insfe::gpu_info();
-        for (const auto& d : info.devices)
-            emit("GPUDEV\t" + std::to_string(d.index) + "\t" + d.name + "\t" + d.type + "\t" +
-                 (d.index == info.defaultDevice ? "1" : "0"));
-        emit(std::string("DONE\t") + (info.ok ? "1" : "0"));
+        // and OpenGL drivers happens here so a broken driver cannot take the GUI down.
+        const auto choices = insfe::gpu_choices();
+        for (const auto& c : choices)
+            emit("GPUDEV\t" + std::to_string(c.api) + "\t" + std::to_string(c.device) + "\t" + c.label + "\t" +
+                 (c.isDefault ? "1" : "0"));
+        emit(std::string("DONE\t") + (choices.empty() ? "0" : "1"));
         return 0;
     }
 #endif
@@ -322,12 +322,14 @@ int run_worker(int argc, wchar_t** argv) {
     }
 #ifdef INS_HAVE_GPU
     if (kind == L"gpu") {
-        // --worker gpu <device -1=default> <onscreen 0/1>: 0 runs the scored
-        // suite, 1 one flight through the Sakura scene in a window.
-        const int device = argc > 3 ? arg(3) : -1;
-        const bool onscreen = arg(4) == 1;
+        // --worker gpu <api 0 Vulkan, 1 OpenGL> <device -1=default> <onscreen 0/1>:
+        // 0 runs the scored suite, 1 one flight through the Sakura scene in a window.
+        ins_gpu_set_api(arg(3) == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
+        const int device = argc > 4 ? arg(4) : -1;
+        const bool onscreen = arg(5) == 1;
         log_line("gpu: " + insfe::Json(ins_gpu_get_info()).text);
-        log_line(std::string("run: gpu, device ") + std::to_string(device) + (onscreen ? ", watch" : ", suite"));
+        log_line(std::string("run: gpu, ") + ins_gpu_api_name(ins_gpu_get_api()) + ", device " + std::to_string(device) +
+                 (onscreen ? ", watch" : ", suite"));
         if (onscreen) {
             g_step = "GPU watch";
             emit("STATUS\tWatching the Sakura scene");
@@ -400,7 +402,7 @@ std::atomic<bool> g_cancelRequested{false};
 std::string g_logPath;
 bool g_gotDone = false;
 std::vector<int> g_cpuIds;
-std::vector<int> g_gpuIds;   // combo row -> Vulkan device index
+std::vector<std::pair<int, int>> g_gpuIds;  // combo row -> (API, device index)
 bool g_gpuProbe = false;      // the running worker is the startup device probe
 
 int px(int v) { return MulDiv(v, g_dpi, 96); }
@@ -507,8 +509,8 @@ void on_worker_line(const std::string& line) {
     if (p.empty()) return;
     if (g_gpuProbe) {
         if (p[0] == L"GPUDEV" && p.size() > 4) {
-            g_gpuIds.push_back(_wtoi(p[1].c_str()));
-            combo_add(IDC_GPU_DEVICE, p[2] + L" · " + p[3]);
+            g_gpuIds.push_back({_wtoi(p[1].c_str()), _wtoi(p[2].c_str())});
+            combo_add(IDC_GPU_DEVICE, p[3]);
             if (p[4] == L"1") combo_set(IDC_GPU_DEVICE, static_cast<int>(g_gpuIds.size()) - 1);
         }
         return;
@@ -534,7 +536,7 @@ void on_worker_exit(DWORD code) {
     }
     if (g_gpuProbe) {
         g_gpuProbe = false;
-        if (g_gpuIds.empty()) combo_add(IDC_GPU_DEVICE, L"No Vulkan GPU found");
+        if (g_gpuIds.empty()) combo_add(IDC_GPU_DEVICE, L"No Vulkan or OpenGL GPU found");
         if (combo_get(IDC_GPU_DEVICE) < 0) combo_set(IDC_GPU_DEVICE, 0);
         set_running(false);
         SetWindowTextW(g_status, L"Ready");
@@ -657,7 +659,7 @@ void create_controls() {
     control(L"BUTTON", L"Run memory benchmark", WS_TABSTOP, 420, y + 14, 140, 30, IDC_RUN_MEM);
 
     y += 92;
-    control(L"BUTTON", L"GPU benchmark (Vulkan · Sakura scene)", BS_GROUPBOX, 10, y, 560, 82, 0);
+    control(L"BUTTON", L"GPU benchmark (Vulkan or OpenGL · Sakura scene)", BS_GROUPBOX, 10, y, 560, 82, 0);
     control(L"STATIC", L"GPU", 0, 22, y + 24, 90, 20, 0);
     control(WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, 120, y + 20, 290, 200, IDC_GPU_DEVICE);
     control(L"STATIC", L"Scored: six subtests, about a minute. Watch: the scene in a window.", 0, 22, y + 54, 390, 20, 0);
@@ -699,7 +701,7 @@ void create_controls() {
 #ifdef INS_HAVE_GPU
     g_gpuProbe = true;
     start_worker(L"gpu-info");
-    SetWindowTextW(g_status, L"Looking for Vulkan GPUs…");
+    SetWindowTextW(g_status, L"Looking for GPUs (Vulkan, OpenGL)…");
 #else
     combo_add(IDC_GPU_DEVICE, L"Not included in this build");
     combo_set(IDC_GPU_DEVICE, 0);
@@ -767,7 +769,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int pick = combo_get(IDC_GPU_DEVICE);
             if (pick < 0 || pick >= static_cast<int>(g_gpuIds.size())) return 0;
             clear_results();
-            start_worker(L"gpu " + std::to_wstring(g_gpuIds[static_cast<size_t>(pick)]) +
+            const auto& choice = g_gpuIds[static_cast<size_t>(pick)];
+            start_worker(L"gpu " + std::to_wstring(choice.first) + L" " + std::to_wstring(choice.second) +
                          (LOWORD(wp) == IDC_WATCH_GPU ? L" 1" : L" 0"));
             return 0;
         }

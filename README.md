@@ -10,6 +10,17 @@ Grab builds from [Releases](../../releases): `insomniac-windows-x64.zip` (`Insom
 
 Channels: tags `vX.Y.Z-alpha.N` → **Alpha**, `vX.Y.Z-beta.N` → **Beta** (both pre-releases), `vX.Y.Z` → **Release**.
 
+## GPU benchmark
+
+Six tests: geometry, texture & fill, shader math, compute, bandwidth and the Sakura scene (1920x1080 offscreen). Each scores 1000 at a stock Galaxy S24 Ultra; the GPU score is their geometric mean (`GPU-0.2`).
+
+Two selectable APIs run the same tests:
+
+- **Vulkan 1.1** (default).
+- **OpenGL**: OpenGL ES 3.1 on Android, OpenGL 4.3 core on Windows and Linux (Linux falls back to ES 3.1). Shaders are translated from the same GLSL sources as the Vulkan SPIR-V (`tools/compile_shaders_gl.py`). The geometry, textures, sizes and timing loop are shared, and frames render identically.
+
+Both are scored against the same reference, so the numbers compare directly between APIs. Select the API in the app's GPU section, in the desktop GUIs' GPU list, or with `insomniac --api opengl gpu-suite`.
+
 ## Desktop CLI
 
 ```text
@@ -17,6 +28,8 @@ insomniac                 # multi-core suite, 4 s cooldowns, single-core suite (
 insomniac --cooldown 0    # no rests between subtests
 insomniac --json run.json # save raw results
 insomniac info | memory | workload <id> [--cpu N]
+insomniac gpu-suite [--api vulkan|opengl]   # six GPU tests, scored
+insomniac gpu [--api opengl] [--onscreen]   # Sakura scene only
 ```
 
 ## Layout
@@ -30,6 +43,7 @@ insomniac info | memory | workload <id> [--cpu N]
 | `gui/linux/` | Linux GUI (`insomniac-gui`): Dear ImGui on GLFW/X11 + OpenGL 3, all built in; links only glibc and loads X11/GL at runtime. Same worker-process design; logs in `~/.local/state/insomniac/logs`. |
 | `frontend/` | Benchmark sequence shared by the CLI and GUI (same as the Android app). |
 | `third_party/zlib/` | zlib 1.3.1, built from source everywhere. |
+| `gpu/` | GPU benchmark: `gpu_shared.hpp` (tests, scene, references), `vk_engine.cpp` (Vulkan), `gl_engine.cpp` + `gl_platform.inc` (OpenGL / ES), `gpu_api.cpp` (C API, API selection), `shaders/` (one GLSL source for both APIs). |
 | `tests/` | Host tests incl. `hotplug_sim.sh` (simulated CPU hotplug and cpuset restriction, no root needed). `tools/hotplug_vm_sim.cpp` does the same on a real kernel (root, disposable VM only). |
 | `docs/ROADMAP.md` | What's next. |
 

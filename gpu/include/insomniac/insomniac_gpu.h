@@ -10,7 +10,18 @@ extern "C" {
 /* Scoring generation for GPU tests (separate from the CPU score). */
 #define INS_GPU_SCORE_VERSION "GPU-0.2"
 
-/* Available Vulkan devices: {"ok":true,"api":"vulkan","devices":[...]} or ok:false with an error. */
+/* Graphics API for every call below. Both run the same tests and shaders and
+ * are scored against the same reference, so their results compare directly.
+ *   Vulkan 1.1 (default)
+ *   OpenGL ES 3.1 on Android, OpenGL 4.3 core on desktops */
+#define INS_GPU_API_VULKAN 0
+#define INS_GPU_API_OPENGL 1
+void ins_gpu_set_api(int api);
+int ins_gpu_get_api(void);
+const char* ins_gpu_api_name(int api); /* "Vulkan", "OpenGL" */
+
+/* Devices for the selected API: {"ok":true,"api":"vulkan"|"opengl","devices":[...]}
+ * or ok:false with an error. OpenGL reports the one device its context runs on. */
 char* ins_gpu_get_info(void);
 
 /* Render the Sakura scene.

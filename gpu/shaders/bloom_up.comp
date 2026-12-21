@@ -2,7 +2,16 @@
 // Tent-filtered upsample of the smaller level, added into the current one.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D src;
+#ifdef GL_ES
+// OpenGL ES allows only r32 formats for read-write images: read the current
+// level through a sampler bound to the same texture, write through the image.
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D dst;
+layout(set = 0, binding = 2) uniform sampler2D dstRead;
+#define LOAD_DST(xy) texelFetch(dstRead, xy, 0)
+#else
 layout(set = 0, binding = 1, rgba16f) uniform image2D dst;
+#define LOAD_DST(xy) imageLoad(dst, xy)
+#endif
 void main() {
     ivec2 size = imageSize(dst);
     ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
@@ -14,5 +23,5 @@ void main() {
             texture(src, uv + texel * vec2(0, -1)).rgb + texture(src, uv + texel * vec2(0, 1)).rgb) * 2.0;
     sum += texture(src, uv + texel * vec2(-1, -1)).rgb + texture(src, uv + texel * vec2(1, -1)).rgb +
            texture(src, uv + texel * vec2(-1, 1)).rgb + texture(src, uv + texel * vec2(1, 1)).rgb;
-    imageStore(dst, xy, vec4(imageLoad(dst, xy).rgb + sum / 16.0, 1.0));
+    imageStore(dst, xy, vec4(LOAD_DST(xy).rgb + sum / 16.0, 1.0));
 }

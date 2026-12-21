@@ -1,5 +1,14 @@
 # Changelog
 
+## GPU benchmark: selectable OpenGL backend
+
+- New OpenGL backend for the GPU benchmark: OpenGL ES 3.1 on Android, OpenGL 4.3 core on Windows and Linux (Linux falls back to ES 3.1 when there is no desktop GL). It runs the same six tests as Vulkan: geometry, texture & fill, shader math, compute, bandwidth and the Sakura scene.
+- Same workloads on both APIs. Test definitions, sizes, the batching and timing loop, scene animation, camera, the texture pack and the S24 Ultra references moved into `gpu/src/gpu_shared.hpp`, which both backends use. OpenGL shaders are generated from the Vulkan GLSL sources by `tools/compile_shaders_gl.py`; every output is validated with glslangValidator. The Vulkan SPIR-V is byte-identical to before.
+- Render targets keep Vulkan's memory layout. Depth is remapped in the generated vertex shaders, and the front-face convention is matched with `glFrontFace(GL_CW)`. Frame 300 rendered by both APIs on the same GPU differs by noise only (PSNR 50 dB).
+- Both APIs are scored against the same Vulkan reference, so scores compare directly. Measured on a Radeon RX 6700 XT (Mesa), GL is within 2% of Vulkan on every test. On a Galaxy S24 Ultra (Adreno 750), GL matches Vulkan on every test except geometry, where the Adreno GL driver reaches about half the Vulkan triangle rate.
+- Selectable everywhere: a "Graphics API" choice in the app's GPU section (remembered; Watch mode uses it too), Vulkan and OpenGL entries in the Windows and Linux GUIs' GPU list, and `--api vulkan|opengl` in the CLI. C API: `ins_gpu_set_api`, `ins_gpu_get_api`, `ins_gpu_api_name`.
+- Nothing links against a GL library: EGL, GLES, libGL and opengl32.dll are opened at run time, so the binaries start on systems without OpenGL. The Windows exes only gain GDI32 imports, which are on the Windows 7 allowlist.
+
 ## 0.9.7 on the shared engine — upstream 0.9.3b–0.9.7 merged into core/
 
 Upstream Insomniac-Android 0.9.7 (0.9.3b, 0.9.5, 0.9.5b, 0.9.5c, 0.9.7) merged

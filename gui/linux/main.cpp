@@ -88,7 +88,7 @@ std::vector<std::string> split_tabs(const std::string& s) {
 // Protocol on stdout, one UTF-8 line per event, tab-separated:
 //   STATUS <text> | PROGRESS <0..1000> | ROW <phase> <name> <throughput> <score> <note>
 //   SCORE <phase> <value> | LOG <path> | DONE <valid 0/1>
-//   GPUDEV <index> <name> <type> <default 0/1>   (--worker gpu-info only)
+//   GPUDEV <api> <index> <label> <default 0/1>   (--worker gpu-info only)
 
 int g_logFd = -1;
 std::mutex g_ioMutex;
@@ -192,12 +192,12 @@ int run_worker(int argc, char** argv) {
 #ifdef INS_HAVE_GPU
     if (kind == "gpu-info") {
         // Startup probe for the device list: no run log. Loading the Vulkan
-        // driver happens here so a broken driver cannot take the GUI down.
-        const insfe::GpuInfo info = insfe::gpu_info();
-        for (const auto& d : info.devices)
-            emit("GPUDEV\t" + std::to_string(d.index) + "\t" + d.name + "\t" + d.type + "\t" +
-                 (d.index == info.defaultDevice ? "1" : "0"));
-        emit(std::string("DONE\t") + (info.ok ? "1" : "0"));
+        // and OpenGL drivers happens here so a broken driver cannot take the GUI down.
+        const auto choices = insfe::gpu_choices();
+        for (const auto& c : choices)
+            emit("GPUDEV\t" + std::to_string(c.api) + "\t" + std::to_string(c.device) + "\t" + c.label + "\t" +
+                 (c.isDefault ? "1" : "0"));
+        emit(std::string("DONE\t") + (choices.empty() ? "0" : "1"));
         return 0;
     }
 #endif
@@ -259,12 +259,14 @@ int run_worker(int argc, char** argv) {
     }
 #ifdef INS_HAVE_GPU
     if (kind == "gpu") {
-        // --worker gpu <device -1=default> <onscreen 0/1>: 0 runs the scored
-        // suite, 1 one flight through the Sakura scene in a window.
-        const int device = argc > 3 ? arg(3) : -1;
-        const bool onscreen = arg(4) == 1;
+        // --worker gpu <api 0 Vulkan, 1 OpenGL> <device -1=default> <onscreen 0/1>:
+        // 0 runs the scored suite, 1 one flight through the Sakura scene in a window.
+        ins_gpu_set_api(arg(3) == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
+        const int device = argc > 4 ? arg(4) : -1;
+        const bool onscreen = arg(5) == 1;
         log_line("gpu: " + insfe::Json(ins_gpu_get_info()).text);
-        log_line(std::string("run: gpu, device ") + std::to_string(device) + (onscreen ? ", watch" : ", suite"));
+        log_line(std::string("run: gpu, ") + ins_gpu_api_name(ins_gpu_get_api()) + ", device " + std::to_string(device) +
+                 (onscreen ? ", watch" : ", suite"));
         if (onscreen) {
             set_step("GPU watch");
             emit("STATUS\tWatching the Sakura scene");
@@ -344,7 +346,7 @@ struct Gui {
 
     std::vector<int> cpuIds;
     std::vector<std::string> cpuLabels;
-    struct GpuEntry { int index; std::string label; };
+    struct GpuEntry { int api; int index; std::string label; };
     std::vector<GpuEntry> gpus;
 
     int cpuMode = 0, cpuPick = 0, cooldown = 4;
@@ -421,7 +423,7 @@ void on_worker_line(const std::string& line) {
     if (p.empty()) return;
     if (g.gpuProbe) {
         if (p[0] == "GPUDEV" && p.size() > 4) {
-            g.gpus.push_back({std::atoi(p[1].c_str()), p[2] + " · " + p[3]});
+            g.gpus.push_back({std::atoi(p[1].c_str()), std::atoi(p[2].c_str()), p[3]});
             if (p[4] == "1") g.gpuPick = static_cast<int>(g.gpus.size()) - 1;
         }
         return;
@@ -584,11 +586,11 @@ void draw_ui(float scale) {
         combo("##memcpu", &g.memCpu, g.cpuLabels, 200 * scale);
     }
 
-    ImGui::SeparatorText("GPU benchmark (Vulkan · Sakura scene)");
+    ImGui::SeparatorText("GPU benchmark (Vulkan or OpenGL · Sakura scene)");
 #ifdef INS_HAVE_GPU
     std::vector<std::string> gpuLabels;
     for (const auto& d : g.gpus) gpuLabels.push_back(d.label);
-    if (gpuLabels.empty()) gpuLabels.push_back(g.gpuProbe ? "Looking for Vulkan GPUs..." : "No Vulkan GPU found");
+    if (gpuLabels.empty()) gpuLabels.push_back(g.gpuProbe ? "Looking for GPUs..." : "No Vulkan or OpenGL GPU found");
     label("GPU", col);
     combo("##gpu", &g.gpuPick, gpuLabels, wide + 80 * scale);
     ImGui::SameLine(right);
@@ -600,7 +602,8 @@ void draw_ui(float scale) {
     ImGui::EndDisabled();
     if ((runGpu || watchGpu) && g.gpuPick >= 0 && g.gpuPick < static_cast<int>(g.gpus.size())) {
         clear_results();
-        start_worker({"gpu", std::to_string(g.gpus[static_cast<size_t>(g.gpuPick)].index), watchGpu ? "1" : "0"});
+        const auto& choice = g.gpus[static_cast<size_t>(g.gpuPick)];
+        start_worker({"gpu", std::to_string(choice.api), std::to_string(choice.index), watchGpu ? "1" : "0"});
     }
 #else
     ImGui::TextDisabled("Not included in this build.");
@@ -744,7 +747,7 @@ int run_gui() {
     fill_cpu_lists();
 #ifdef INS_HAVE_GPU
     g.gpuProbe = true;
-    g.status = "Looking for Vulkan GPUs...";
+    g.status = "Looking for GPUs (Vulkan, OpenGL)...";
     start_worker({"gpu-info"});
 #endif
 

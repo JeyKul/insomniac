@@ -1,5 +1,6 @@
-# GPU benchmark (Vulkan 1.1). Vulkan is loaded at runtime through volk, so
-# binaries never link vulkan-1.dll / libvulkan.so and still start without it.
+# GPU benchmark: Vulkan 1.1 and OpenGL (ES 3.1 / 4.3 core) backends. Both APIs
+# are loaded at runtime (volk; EGL/WGL + GetProcAddress), so binaries never
+# link vulkan-1.dll, libvulkan.so, opengl32.dll or libGL and start without them.
 # CC0 texture pack, embedded as a C array (single-file binaries, no Python at build time).
 set(INS_PACK ${CMAKE_CURRENT_LIST_DIR}/../assets/textures/sakura.pack)
 set(INS_PACK_C ${CMAKE_CURRENT_BINARY_DIR}/sakura_pack.c)
@@ -10,7 +11,9 @@ add_custom_command(OUTPUT ${INS_PACK_C}
     COMMENT "Embedding GPU texture pack")
 
 add_library(insomniac_gpu STATIC
+    src/gpu_api.cpp
     src/vk_engine.cpp
+    src/gl_engine.cpp
     src/sakura_geometry.cpp
     ${INS_PACK_C}
     ${CMAKE_CURRENT_LIST_DIR}/../third_party/volk/volk.c)

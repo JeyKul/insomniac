@@ -3,6 +3,8 @@
 ## Done
 - Windows GUI (Win32, Windows 7+, crash-isolated worker process, run logs with system info), with the GPU scene.
 - Linux GUI (Dear ImGui + GLFW built in, glibc only), same worker design, CPU/memory/GPU.
+- GPU benchmark on Vulkan or OpenGL (ES 3.1 / 4.3 core), selectable everywhere, same tests and
+  references; OpenGL shaders generated from the Vulkan GLSL sources.
 - Android keeps the screen awake and dims it during benchmark runs.
 - Hotplug-safe CPU runners (multi-core runs on the cores that come online,
   single-core waits up to 4 s with wake load). See `tests/hotplug_sim.sh`.

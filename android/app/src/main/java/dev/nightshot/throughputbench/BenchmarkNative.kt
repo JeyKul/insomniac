@@ -1,6 +1,9 @@
 package dev.nightshot.throughputbench
 
 object BenchmarkNative {
+    const val GPU_API_VULKAN = 0
+    const val GPU_API_OPENGL = 1
+
     init { System.loadLibrary("throughputbench") }
 
     external fun getCpuInfo(): String
@@ -33,6 +36,9 @@ object BenchmarkNative {
         perThreadArrays: Boolean
     ): String
 
+    /** Graphics API for every GPU call: [GPU_API_VULKAN] or [GPU_API_OPENGL] (OpenGL ES 3.1). */
+    external fun setGpuApi(api: Int)
+    external fun getGpuApi(): Int
     external fun getGpuInfo(): String
     external fun getGpuProgress(): Int
     external fun cancelGpu()

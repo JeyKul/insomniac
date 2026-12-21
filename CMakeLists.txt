@@ -15,7 +15,7 @@ endif()
 
 add_subdirectory(core)
 
-option(INS_BUILD_GPU "Build the Vulkan GPU benchmark" ON)
+option(INS_BUILD_GPU "Build the GPU benchmark (Vulkan and OpenGL)" ON)
 if(INS_BUILD_GPU AND NOT APPLE)
     add_subdirectory(gpu)
 endif()

@@ -44,6 +44,7 @@ class GpuSceneActivity : Activity(), SurfaceHolder.Callback {
             // Display priority: a background-priority render thread lands on little
             // cores and the GPU governor then never ramps up.
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            BenchmarkNative.setGpuApi(intent.getIntExtra(EXTRA_API, BenchmarkNative.GPU_API_VULKAN))
             val result = BenchmarkNative.runGpuScene(renderWidth, renderHeight, 0, WATCH_MS, surface)
             android.util.Log.i("InsomniacGpu", "watch: $result")
             runOnUiThread { finish() }
@@ -57,7 +58,8 @@ class GpuSceneActivity : Activity(), SurfaceHolder.Callback {
         renderThread = null
     }
 
-    private companion object {
-        const val WATCH_MS = 20000  // one flight through the scene
+    companion object {
+        const val EXTRA_API = "gpu_api"  // BenchmarkNative.GPU_API_*
+        private const val WATCH_MS = 20000  // one flight through the scene
     }
 }

@@ -28,6 +28,7 @@
 #include "volk.h"
 
 #include "insomniac/insomniac_gpu.h"
+#include "gpu_backends.hpp"
 #include "sakura_geometry.hpp"
 #include <zlib.h>
 
@@ -44,198 +45,18 @@
 #include <string>
 #include <vector>
 
-extern "C" const unsigned char ins_sakura_pack[];
-extern "C" const size_t ins_sakura_pack_size;
-
 namespace insgpu {
 namespace {
 
 #include "generated/shaders.inc"
 
-// Texture pack written by tools/pack_textures.py (see that file for the layout).
-struct PackedTexture {
-    std::string name;
-    uint32_t width, height, mips, channels;
-    std::vector<std::vector<uint8_t>> levels;  // expanded to 4 (colour) or 2 (normal) channels
-};
+#include "gpu_shared.hpp"
 
-std::vector<PackedTexture> load_texture_pack() {
-    const unsigned char* p = ins_sakura_pack;
-    if (ins_sakura_pack_size < 12 || std::memcmp(p, "INSPACK1", 8) != 0) throw std::runtime_error("texture pack corrupt");
-    uint32_t count;
-    std::memcpy(&count, p + 8, 4);
-    size_t offset = 12;
-    std::vector<PackedTexture> textures(count);
-    size_t rawTotal = 0;
-    for (auto& t : textures) {
-        char name[17] = {};
-        std::memcpy(name, p + offset, 16);
-        uint32_t fields[4];
-        std::memcpy(fields, p + offset + 16, 16);
-        offset += 32;
-        t.name = name;
-        t.width = fields[0];
-        t.height = fields[1];
-        t.mips = fields[2];
-        t.channels = fields[3];
-        for (uint32_t m = 0, w = t.width, h = t.height; m < t.mips; ++m, w = std::max(1u, w / 2), h = std::max(1u, h / 2))
-            rawTotal += static_cast<size_t>(w) * h * t.channels;
-    }
-    std::vector<uint8_t> raw(rawTotal);
-    uLongf rawLen = static_cast<uLongf>(rawTotal);
-    if (uncompress(raw.data(), &rawLen, p + offset, static_cast<uLong>(ins_sakura_pack_size - offset)) != Z_OK || rawLen != rawTotal)
-        throw std::runtime_error("texture pack decompression failed");
-    size_t cursor = 0;
-    for (auto& t : textures) {
-        for (uint32_t m = 0, w = t.width, h = t.height; m < t.mips; ++m, w = std::max(1u, w / 2), h = std::max(1u, h / 2)) {
-            const size_t px = static_cast<size_t>(w) * h;
-            std::vector<uint8_t> level(px * (t.channels == 3 ? 4 : 2));
-            for (size_t i = 0; i < px; ++i) {
-                if (t.channels == 3) {
-                    level[i * 4 + 0] = raw[cursor + i * 3 + 0];
-                    level[i * 4 + 1] = raw[cursor + i * 3 + 1];
-                    level[i * 4 + 2] = raw[cursor + i * 3 + 2];
-                    level[i * 4 + 3] = 255;
-                } else {
-                    level[i * 2 + 0] = raw[cursor + i * 2 + 0];
-                    level[i * 2 + 1] = raw[cursor + i * 2 + 1];
-                }
-            }
-            cursor += px * t.channels;
-            t.levels.push_back(std::move(level));
-        }
-    }
-    return textures;
-}
-
-using Clock = std::chrono::steady_clock;
-std::atomic<int> g_progress{0};
-std::atomic<bool> g_cancel{false};
-
-struct VkError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
+using VkError = GpuError;
 
 void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) throw VkError(std::string(what) + " failed (VkResult " + std::to_string(r) + ")");
 }
-
-std::string json_escape(const std::string& s) {
-    std::string out;
-    for (char c : s) {
-        if (c == '"' || c == '\\') out += '\\';
-        if (static_cast<unsigned char>(c) >= 0x20) out += c;
-    }
-    return out;
-}
-
-// ---------------------------------------------------------------- math
-
-struct Mat4 {
-    float m[16];  // column-major
-};
-
-Mat4 mul(const Mat4& a, const Mat4& b) {
-    Mat4 r{};
-    for (int c = 0; c < 4; ++c)
-        for (int row = 0; row < 4; ++row) {
-            float s = 0;
-            for (int k = 0; k < 4; ++k) s += a.m[k * 4 + row] * b.m[c * 4 + k];
-            r.m[c * 4 + row] = s;
-        }
-    return r;
-}
-
-Mat4 identity() {
-    Mat4 r{};
-    r.m[0] = r.m[5] = r.m[10] = r.m[15] = 1;
-    return r;
-}
-
-Mat4 inverse(const Mat4& mat) {
-    const float* m = mat.m;
-    float inv[16];
-    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
-    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
-    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
-    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
-    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
-    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
-    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
-    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
-    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
-    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
-    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
-    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
-    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
-    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
-    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
-    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
-    float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
-    det = det != 0.f ? 1.f / det : 0.f;
-    Mat4 r;
-    for (int i = 0; i < 16; ++i) r.m[i] = inv[i] * det;
-    return r;
-}
-
-struct Vec3 {
-    float x, y, z;
-};
-Vec3 sub(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
-Vec3 cross3(Vec3 a, Vec3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
-float dot3(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
-Vec3 norm3(Vec3 a) {
-    const float l = std::sqrt(dot3(a, a));
-    return {a.x / l, a.y / l, a.z / l};
-}
-
-Mat4 look_at(Vec3 eye, Vec3 target, Vec3 up) {
-    const Vec3 f = norm3(sub(target, eye));
-    const Vec3 s = norm3(cross3(f, up));
-    const Vec3 u = cross3(s, f);
-    Mat4 r = identity();
-    r.m[0] = s.x; r.m[4] = s.y; r.m[8] = s.z;
-    r.m[1] = u.x; r.m[5] = u.y; r.m[9] = u.z;
-    r.m[2] = -f.x; r.m[6] = -f.y; r.m[10] = -f.z;
-    r.m[12] = -dot3(s, eye);
-    r.m[13] = -dot3(u, eye);
-    r.m[14] = dot3(f, eye);
-    return r;
-}
-
-// Vulkan clip space: y down, depth 0..1.
-Mat4 perspective(float fovy, float aspect, float zn, float zf) {
-    const float f = 1.f / std::tan(fovy * 0.5f);
-    Mat4 r{};
-    r.m[0] = f / aspect;
-    r.m[5] = -f;
-    r.m[10] = zf / (zn - zf);
-    r.m[11] = -1.f;
-    r.m[14] = zn * zf / (zn - zf);
-    return r;
-}
-
-Mat4 ortho(float l, float rr, float b, float t, float zn, float zf) {
-    Mat4 r = identity();
-    r.m[0] = 2.f / (rr - l);
-    r.m[5] = 2.f / (t - b);
-    r.m[10] = -1.f / (zf - zn);
-    r.m[12] = -(rr + l) / (rr - l);
-    r.m[13] = -(t + b) / (t - b);
-    r.m[14] = -zn / (zf - zn);
-    return r;
-}
-
-struct SceneUniforms {
-    Mat4 viewProj;
-    Mat4 invViewProj;
-    Mat4 lightViewProj;
-    float camPos[4];
-    float sunDir[4];
-    float sunColor[4];
-    float misc[4];
-    float screen[4];
-};
 
 // ---------------------------------------------------------------- windows
 
@@ -936,13 +757,6 @@ void set_viewport(VkCommandBuffer cmd, uint32_t w, uint32_t h) {
 // ---------------------------------------------------------------- the renderer
 
 constexpr int kFramesInFlight = 2;
-constexpr uint32_t kShadowSize = 2048;
-constexpr int kBloomLevels = 6;
-constexpr uint32_t kPetalCount = 6000;
-constexpr uint32_t kGrassCandidates = 110000;
-constexpr int kDumpFrame = 300;
-// Camera path and animation loop: 600 frames (10 s of scene time).
-constexpr int kLoopFrames = 600;
 
 struct PushScene {
     int32_t pass;
@@ -1190,9 +1004,7 @@ private:
         VkQueryPool queries = VK_NULL_HANDLE;
         bool queriesPending = false;
     };
-    // GPU timestamps between passes: per-pass cost, reported for tuning.
-    static constexpr int kStamps = 7;
-    static constexpr const char* kPassNames[kStamps - 1] = {"shadow", "reflection", "main", "sunShafts", "bloom", "composite"};
+    // GPU timestamps between passes (kStamps, kPassNames): per-pass cost, reported for tuning.
     double passSum_[kStamps - 1] = {};
     double waitMs_[3] = {};
     uint64_t waitFrames_ = 0;
@@ -1797,50 +1609,8 @@ private:
 
     // ---- per frame ----
     void update_uniforms(Frame& f, double sceneFrame) {
-        const float time = static_cast<float>(sceneFrame / 60.0);
-        const float loop = static_cast<float>(std::fmod(sceneFrame, static_cast<double>(kLoopFrames)) / kLoopFrames);
-        const float ang = 0.6f + loop * 2.f * 3.14159265f;
-        // Orbit a point between the tree and the pond so both stay in frame.
-        const float radius = 13.5f + 2.5f * std::sin(loop * 4.f * 3.14159265f);
-        const float base = geo_.treeBase[1];
-        const Vec3 center = {3.f, 0.f, 2.f};
-        const Vec3 eye = {center.x + std::cos(ang) * radius, base + 3.0f + 1.3f * std::sin(loop * 2.f * 3.14159265f + 1.f),
-                          center.z + std::sin(ang) * radius};
-        const Vec3 target = {1.8f, base + 4.4f, 1.2f};
-        const Mat4 view = look_at(eye, target, {0, 1, 0});
-        const Mat4 proj = perspective(0.85f, static_cast<float>(width_) / static_cast<float>(height_), 0.1f, 600.f);
-        Mat4 mirror = identity();
-        mirror.m[5] = -1.f;  // reflect across the water plane y = 0
-
-        const Vec3 sun = norm3({-0.55f, 0.24f, -0.80f});
-        const Vec3 lightCenter = {2.f, base + 3.f, 2.f};
-        const Mat4 lightView = look_at({lightCenter.x + sun.x * 80.f, lightCenter.y + sun.y * 80.f, lightCenter.z + sun.z * 80.f},
-                                       lightCenter, {0, 1, 0});
-        const Mat4 lightProj = ortho(-34.f, 34.f, -34.f, 34.f, 1.f, 200.f);
-
         for (int v = 0; v < 2; ++v) {
-            SceneUniforms u{};
-            const bool reflection = v == 0;
-            u.viewProj = reflection ? mul(proj, mul(view, mirror)) : mul(proj, view);
-            u.invViewProj = inverse(u.viewProj);
-            u.lightViewProj = mul(lightProj, lightView);
-            u.camPos[0] = eye.x;
-            u.camPos[1] = reflection ? -eye.y : eye.y;
-            u.camPos[2] = eye.z;
-            u.sunDir[0] = sun.x;
-            u.sunDir[1] = sun.y;
-            u.sunDir[2] = sun.z;
-            u.sunColor[0] = 3.1f;
-            u.sunColor[1] = 2.2f;
-            u.sunColor[2] = 1.45f;
-            u.misc[0] = time;
-            u.misc[1] = static_cast<float>(sceneFrame);
-            u.misc[2] = reflection ? 1.f : 0.f;
-            const uint32_t w = width_, h = height_;
-            u.screen[0] = static_cast<float>(w);
-            u.screen[1] = static_cast<float>(h);
-            u.screen[2] = 1.f / static_cast<float>(width_);
-            u.screen[3] = 1.f / static_cast<float>(height_);
+            const SceneUniforms u = scene_uniforms(geo_.treeBase[1], width_, height_, sceneFrame, v == 0);
             std::memcpy(f.ubo[v].mapped, &u, sizeof(u));
         }
     }
@@ -2001,26 +1771,11 @@ private:
     }
 };
 
-// Offscreen frames sample the animation loop with a golden-ratio sequence:
-// after any number of frames the camera positions are spread evenly over the
-// loop, so a slow GPU (few frames) and a fast GPU (many frames) measure the
-// same average scene cost. Onscreen plays the loop smoothly instead, at 30
-// scene frames per second independent of frame rate, so one loop is 20 s.
-double scene_frame_for(uint64_t n, bool onscreen, double elapsedSeconds) {
-    if (onscreen) return elapsedSeconds * 30.0;  // half speed: one calm 20 s flight
-    const double golden = 0.6180339887498949;
-    const double f = std::fmod(static_cast<double>(n) * golden, 1.0);
-    return std::floor(f * kLoopFrames);
-}
-
 std::string run_scene(int deviceIndex, int width, int height, int warmupMs, int durationMs, bool onscreen,
                       void* native, const char* dumpPath) {
     g_progress = 0;
     g_cancel = false;
-    width = std::max(64, std::min(7680, width)) & ~1;
-    height = std::max(64, std::min(4320, height)) & ~1;
-    warmupMs = std::max(0, std::min(10000, warmupMs));
-    durationMs = std::max(1000, std::min(120000, durationMs));
+    clamp_scene_args(width, height, warmupMs, durationMs);
 
     std::unique_ptr<Window> window;
     if (onscreen) window = make_window(width, height, native);
@@ -2132,82 +1887,27 @@ std::string run_scene(int deviceIndex, int width, int height, int warmupMs, int 
 
 #include "synthetic_tests.inc"
 
-// Reference throughputs: a stock Galaxy S24 Ultra (Snapdragon 8 Gen 3 for
-// Galaxy, Adreno 750) scores 1000 on every test. Mean of three full suite
-// runs, each from a cool start; throttling during the suite is part of the
-// result, as on every other device. 2026-12-13.
-const double kGpuReference[kTestCount] = {
-    894.6e6,  // geometry: triangles/s
-    73.37e9,  // texture & fill: texels/s
-    189.5e6,  // shader math: pixels/s
-    21.11e9,  // compute: interactions/s
-    128.6e9,  // bandwidth: bytes/s
-    95.76,    // Sakura scene: frames/s at 1920x1080
-};
-
-char* dup(const std::string& s) {
-    char* out = static_cast<char*>(std::malloc(s.size() + 1));
-    if (out) std::memcpy(out, s.c_str(), s.size() + 1);
-    return out;
-}
-
 } // namespace
+
+std::string vk_get_info() {
+    Instance instance(nullptr);
+    const auto devices = instance.devices();
+    std::string s = "{\"ok\":true,\"api\":\"vulkan\",\"loaderVersion\":\"";
+    const uint32_t v = volkGetInstanceVersion();
+    s += std::to_string(VK_API_VERSION_MAJOR(v)) + "." + std::to_string(VK_API_VERSION_MINOR(v)) + "." +
+         std::to_string(VK_API_VERSION_PATCH(v)) + "\",\"defaultDevice\":" + std::to_string(default_device(devices)) +
+         ",\"devices\":[";
+    for (size_t i = 0; i < devices.size(); ++i) s += (i ? "," : "") + device_json(devices[i], static_cast<int>(i));
+    return s + "]}";
+}
+
+std::string vk_run_scene(int device, int width, int height, int warmupMs, int durationMs, bool onscreen,
+                         void* nativeWindow, const char* dumpPath) {
+    return run_scene(device, width, height, warmupMs, durationMs, onscreen, nativeWindow, dumpPath);
+}
+
+std::string vk_run_synthetic(int test, int device, int warmupMs, int durationMs) {
+    return run_synthetic(test, device, warmupMs, durationMs);
+}
+
 } // namespace insgpu
-
-extern "C" {
-
-char* ins_gpu_get_info(void) {
-    using namespace insgpu;
-    try {
-        Instance instance(nullptr);
-        const auto devices = instance.devices();
-        std::string s = "{\"ok\":true,\"api\":\"vulkan\",\"loaderVersion\":\"";
-        const uint32_t v = volkGetInstanceVersion();
-        s += std::to_string(VK_API_VERSION_MAJOR(v)) + "." + std::to_string(VK_API_VERSION_MINOR(v)) + "." +
-             std::to_string(VK_API_VERSION_PATCH(v)) + "\",\"defaultDevice\":" + std::to_string(default_device(devices)) +
-             ",\"devices\":[";
-        for (size_t i = 0; i < devices.size(); ++i) s += (i ? "," : "") + device_json(devices[i], static_cast<int>(i));
-        return dup(s + "]}");
-    } catch (const std::exception& e) {
-        return dup(std::string("{\"ok\":false,\"api\":\"vulkan\",\"devices\":[],\"error\":\"") + json_escape(e.what()) + "\"}");
-    }
-}
-
-char* ins_gpu_run_scene(int device, int width, int height, int warmupMs, int durationMs, int onscreen,
-                        void* nativeWindow, const char* dumpPath) {
-    using namespace insgpu;
-    try {
-        return dup(run_scene(device, width, height, warmupMs, durationMs, onscreen != 0, nativeWindow, dumpPath));
-    } catch (const std::exception& e) {
-        g_progress = 1000;
-        return dup(std::string("{\"ok\":false,\"test\":\"sakura\",\"api\":\"vulkan\",\"error\":\"") + json_escape(e.what()) + "\"}");
-    }
-}
-
-char* ins_gpu_run_test(int test, int device, int warmupMs, int durationMs) {
-    using namespace insgpu;
-    if (test < 0 || test >= kTestCount) return dup("{\"ok\":false,\"error\":\"unknown test\"}");
-    try {
-        if (test == kTestScene) return dup(run_scene(device, 1920, 1080, warmupMs, durationMs, false, nullptr, nullptr));
-        return dup(run_synthetic(test, device, warmupMs, durationMs));
-    } catch (const std::exception& e) {
-        g_progress = 1000;
-        return dup(std::string("{\"ok\":false,\"test\":\"") + kGpuTests[test].id + "\",\"api\":\"vulkan\",\"error\":\"" +
-                   json_escape(e.what()) + "\"}");
-    }
-}
-
-const char* ins_gpu_test_id(int test) { return test >= 0 && test < insgpu::kTestCount ? insgpu::kGpuTests[test].id : ""; }
-const char* ins_gpu_test_name(int test) { return test >= 0 && test < insgpu::kTestCount ? insgpu::kGpuTests[test].name : ""; }
-const char* ins_gpu_test_unit(int test) { return test >= 0 && test < insgpu::kTestCount ? insgpu::kGpuTests[test].unit : ""; }
-
-double ins_gpu_score(int test, double throughput) {
-    if (test < 0 || test >= insgpu::kTestCount || !(throughput > 0.0)) return 0.0;
-    const double ref = insgpu::kGpuReference[test];
-    return ref > 0.0 ? 1000.0 * throughput / ref : 0.0;
-}
-
-int ins_gpu_get_progress(void) { return insgpu::g_progress.load(); }
-void ins_gpu_cancel(void) { insgpu::g_cancel = true; }
-
-} // extern "C"

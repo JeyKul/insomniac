@@ -43,7 +43,7 @@ float glyphPixel(int glyph, ivec2 cell) {
 vec3 fpsOverlay(vec3 col) {
     vec2 size = (P.rotation == 1 || P.rotation == 3) ? vec2(P.targetHeight, P.targetWidth) : vec2(P.targetWidth, P.targetHeight);
     vec2 frag = upright(gl_FragCoord.xy / vec2(P.targetWidth, P.targetHeight)) * size;
-    float px = max(2.0, floor(textureSize(hdr, 0).y / 270.0));
+    float px = max(2.0, floor(float(textureSize(hdr, 0).y) / 270.0));
     vec2 origin = vec2(floor(size.x * 0.5 - 14.0 * px), 14.0);
     vec2 local = (frag - origin) / px;
     int value = int(P.fps + 0.5);

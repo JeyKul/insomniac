@@ -1,37 +1,6 @@
-// Synthetic GPU subtests, included by vk_engine.cpp inside namespace insgpu.
-//
-// Each test repeats one fixed unit of GPU work (an "iteration") and reports
-// units per second, like the CPU workloads. Iterations are batched so one
-// submit takes about 8 ms on the device being measured: a fast GPU stays
-// busy, and a slow one (a phone, an iGPU, lavapipe) never gets a long
-// submit that a driver watchdog could mistake for a hang.
-
-enum GpuTest { kTestGeometry = 0, kTestTexture, kTestShaderMath, kTestCompute, kTestBandwidth, kTestScene, kTestCount };
-
-struct GpuTestInfo {
-    const char* id;
-    const char* name;
-    const char* unit;
-};
-
-const GpuTestInfo kGpuTests[kTestCount] = {
-    {"geometry", "Geometry", "triangles/s"},
-    {"texture", "Texture & fill", "texels/s"},
-    {"shader", "Shader math", "pixels/s"},
-    {"compute", "Compute", "interactions/s"},
-    {"bandwidth", "Bandwidth", "bytes/s"},
-    {"scene", "Sakura scene", "frames/s"},
-};
-
-constexpr uint32_t kTestWidth = 1920, kTestHeight = 1080;
-constexpr uint32_t kGeometryInstances = 256;
-constexpr uint32_t kTextureLayersPerPass = 16;
-constexpr uint32_t kBodies = 8192;
-// Two 4K RGBA16F targets, 133 MB together: larger than any GPU cache (the
-// RX 6000 Infinity Cache is 96-128 MB), so this measures memory, not cache.
-constexpr uint32_t kBlurWidth = 3840, kBlurHeight = 2160;
-constexpr double kBatchTargetMs = 8.0;
-constexpr uint32_t kMaxBatch = 4096;
+// Synthetic GPU subtests (Vulkan), included by vk_engine.cpp inside namespace
+// insgpu. Test definitions, sizes and the timing loop are in gpu_shared.hpp
+// and shared with the OpenGL backend (gl_engine.cpp).
 
 class Synthetic {
 public:
@@ -213,40 +182,9 @@ protected:
 class GeometryTest : public Synthetic {
 public:
     explicit GeometryTest(Device& d) : Synthetic(d) {
-        // Icosphere, 4 subdivisions: 2562 vertices, 5120 triangles, bumped so
-        // it is not a perfect sphere. Normals follow the bumps roughly.
-        std::vector<Vec3> v;
-        std::vector<uint32_t> idx;
-        const float t = (1.f + std::sqrt(5.f)) / 2.f;
-        for (Vec3 p : {Vec3{-1, t, 0}, Vec3{1, t, 0}, Vec3{-1, -t, 0}, Vec3{1, -t, 0}, Vec3{0, -1, t}, Vec3{0, 1, t},
-                       Vec3{0, -1, -t}, Vec3{0, 1, -t}, Vec3{t, 0, -1}, Vec3{t, 0, 1}, Vec3{-t, 0, -1}, Vec3{-t, 0, 1}})
-            v.push_back(norm3(p));
-        idx = {0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8,
-               3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1};
-        for (int level = 0; level < 4; ++level) {
-            std::vector<uint32_t> next;
-            std::vector<std::pair<uint64_t, uint32_t>> cache;
-            auto mid = [&](uint32_t a, uint32_t b) {
-                const uint64_t key = (static_cast<uint64_t>(std::min(a, b)) << 32) | std::max(a, b);
-                for (const auto& c : cache)
-                    if (c.first == key) return c.second;
-                const Vec3 m = norm3({(v[a].x + v[b].x) * .5f, (v[a].y + v[b].y) * .5f, (v[a].z + v[b].z) * .5f});
-                v.push_back(m);
-                cache.push_back({key, static_cast<uint32_t>(v.size() - 1)});
-                return static_cast<uint32_t>(v.size() - 1);
-            };
-            for (size_t i = 0; i < idx.size(); i += 3) {
-                const uint32_t a = idx[i], b = idx[i + 1], c = idx[i + 2];
-                const uint32_t ab = mid(a, b), bc = mid(b, c), ca = mid(c, a);
-                next.insert(next.end(), {a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca});
-            }
-            idx.swap(next);
-        }
         std::vector<float> verts;
-        for (const Vec3& p : v) {
-            const float bump = 1.f + 0.08f * std::sin(p.x * 9.f) * std::sin(p.y * 7.f) * std::sin(p.z * 8.f);
-            verts.insert(verts.end(), {p.x * bump, p.y * bump, p.z * bump, p.x, p.y, p.z});
-        }
+        std::vector<uint32_t> idx;
+        build_test_icosphere(verts, idx);
         indexCount_ = static_cast<uint32_t>(idx.size());
         vb_ = keep(dev_.upload(verts.data(), verts.size() * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)).buffer;
         ib_ = keep(dev_.upload(idx.data(), idx.size() * sizeof(uint32_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT)).buffer;
@@ -267,9 +205,7 @@ public:
         pd.layout = layout_;
         pipeline_ = graphics(pd);
         work = static_cast<double>(indexCount_ / 3) * kGeometryInstances;
-        detail = "{\"trianglesPerMesh\":" + std::to_string(indexCount_ / 3) + ",\"instancesPerDraw\":" +
-                 std::to_string(kGeometryInstances) + ",\"width\":" + std::to_string(kTestWidth) + ",\"height\":" +
-                 std::to_string(kTestHeight) + "}";
+        detail = geometry_detail(indexCount_ / 3);
     }
     void record(VkCommandBuffer cmd, uint32_t iterations, uint64_t first) override {
         // One render pass per iteration, like one frame: tiling GPUs bin each
@@ -280,7 +216,7 @@ public:
             const VkDeviceSize zero = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &vb_, &zero);
             vkCmdBindIndexBuffer(cmd, ib_, 0, VK_INDEX_TYPE_UINT32);
-            const float push[2] = {static_cast<float>(kTestWidth) / kTestHeight, static_cast<float>((first + i) % 4096) * 0.02f};
+            const float push[2] = {static_cast<float>(kTestWidth) / kTestHeight, geometry_time(first + i)};
             vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), push);
             vkCmdDrawIndexed(cmd, indexCount_, kGeometryInstances, 0, 0, 0);
             vkCmdEndRenderPass(cmd);
@@ -302,10 +238,11 @@ public:
     explicit TextureTest(Device& d) : Synthetic(d) {
         // The scene's four CC0 colour maps (sRGB, full mip chains).
         const std::vector<PackedTexture> pack = load_texture_pack();
-        const char* names[4] = {"bark_c", "grass_c", "rock_c", "mud_c"};
+        const char* const* names = kTextureTestMaps;
         size_t total = 0;
         std::vector<const PackedTexture*> picks;
-        for (const char* n : names) {
+        for (int k = 0; k < 4; ++k) {
+            const char* n = names[k];
             const PackedTexture* t = nullptr;
             for (const auto& c : pack)
                 if (c.name == n) t = &c;
@@ -372,8 +309,7 @@ public:
         pd.layout = layout_;
         pipeline_ = graphics(pd);
         work = 4.0 * kTestWidth * kTestHeight;  // four filtered samples per pixel per layer
-        detail = "{\"samplesPerPixel\":4,\"layersPerPass\":" + std::to_string(kTextureLayersPerPass) +
-                 ",\"width\":" + std::to_string(kTestWidth) + ",\"height\":" + std::to_string(kTestHeight) + "}";
+        detail = texture_detail();
     }
     void record(VkCommandBuffer cmd, uint32_t iterations, uint64_t first) override {
         // One iteration = one blended full-screen layer; 16 layers per pass.
@@ -382,9 +318,8 @@ public:
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
             vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &set_, 0, nullptr);
             for (uint32_t layer = 0; layer < kTextureLayersPerPass && i < iterations; ++layer, ++i) {
-                const double n = static_cast<double>((first + i) % 100003);
-                const float push[2] = {static_cast<float>(std::fmod(n * 0.6180339887, 1.0)),
-                                       static_cast<float>(std::fmod(n * 0.3819660113, 1.0))};
+                float push[2];
+                texture_offset(first + i, push);
                 vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
                 vkCmdDraw(cmd, 3, 1, 0, 0);
             }
@@ -417,15 +352,14 @@ public:
         pd.layout = layout_;
         pipeline_ = graphics(pd);
         work = static_cast<double>(kTestWidth) * kTestHeight;
-        detail = "{\"marchSteps\":64,\"shadowSteps\":12,\"width\":" + std::to_string(kTestWidth) + ",\"height\":" +
-                 std::to_string(kTestHeight) + "}";
+        detail = shader_detail();
     }
     void record(VkCommandBuffer cmd, uint32_t iterations, uint64_t first) override {
         for (uint32_t i = 0; i < iterations; ++i) {
             begin(cmd, rp_, fb_, kTestWidth, kTestHeight, false);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
             const float push[3] = {static_cast<float>(kTestWidth), static_cast<float>(kTestHeight),
-                                   static_cast<float>((first + i) % 600) * (1.f / 30.f)};
+                                   raymarch_time(first + i)};
             vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), push);
             vkCmdDraw(cmd, 3, 1, 0, 0);
             vkCmdEndRenderPass(cmd);
@@ -443,23 +377,8 @@ private:
 class ComputeTest : public Synthetic {
 public:
     explicit ComputeTest(Device& d) : Synthetic(d) {
-        // Deterministic start: a cold disc of bodies, fixed seed.
-        std::vector<float> pos(kBodies * 4), vel(kBodies * 4, 0.f);
-        uint32_t seed = 12345u;
-        auto rnd = [&]() {
-            seed = seed * 1664525u + 1013904223u;
-            return static_cast<float>(seed >> 8) / 16777216.f;
-        };
-        for (uint32_t i = 0; i < kBodies; ++i) {
-            const float r = 2.f + 18.f * std::sqrt(rnd()), a = rnd() * 6.2831853f;
-            pos[i * 4 + 0] = std::cos(a) * r;
-            pos[i * 4 + 1] = (rnd() - 0.5f) * 1.5f;
-            pos[i * 4 + 2] = std::sin(a) * r;
-            pos[i * 4 + 3] = (0.5f + rnd()) * (4000.f / kBodies);  // mass
-            const float speed = 0.2f * std::sqrt(1.f / r);
-            vel[i * 4 + 0] = -std::sin(a) * speed;
-            vel[i * 4 + 2] = std::cos(a) * speed;
-        }
+        std::vector<float> pos, vel;
+        build_test_bodies(pos, vel);
         const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         const Buffer& a = keep(dev_.upload(pos.data(), pos.size() * sizeof(float), storage));
         const Buffer& b = keep(dev_.upload(pos.data(), pos.size() * sizeof(float), storage));
@@ -477,7 +396,7 @@ public:
         nbody_ = compute(shader(spv_t_nbody_comp, sizeof(spv_t_nbody_comp)), layout_);
         reduce_ = compute(shader(spv_t_reduce_comp, sizeof(spv_t_reduce_comp)), layout_);
         work = static_cast<double>(kBodies) * kBodies;
-        detail = "{\"bodies\":" + std::to_string(kBodies) + ",\"workgroup\":256}";
+        detail = compute_detail();
     }
     void record(VkCommandBuffer cmd, uint32_t iterations, uint64_t first) override {
         struct { uint32_t count; float dt; } push{kBodies, 0.01f};
@@ -539,8 +458,7 @@ public:
         });
         // Effective traffic: each pass reads and writes every 8-byte texel once.
         work = 2.0 * kBlurWidth * kBlurHeight * 16.0;
-        detail = "{\"width\":" + std::to_string(kBlurWidth) + ",\"height\":" + std::to_string(kBlurHeight) +
-                 ",\"format\":\"RGBA16F\",\"passesPerIteration\":2,\"taps\":9}";
+        detail = bandwidth_detail();
     }
     void record(VkCommandBuffer cmd, uint32_t iterations, uint64_t) override {
         for (uint32_t i = 0; i < iterations; ++i) {
@@ -603,67 +521,27 @@ std::string run_synthetic(int test, int deviceIndex, int warmupMs, int durationM
         fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
         for (auto& f : fences) check(vkCreateFence(device.dev, &fi, nullptr, &f), "vkCreateFence");
 
-        uint64_t issued = 0;
-        auto submit = [&](int slot, uint32_t n) {
+        int slot = 0;
+        auto submit = [&](uint32_t n, uint64_t first) {
             check(vkWaitForFences(device.dev, 1, &fences[slot], VK_TRUE, UINT64_MAX), "vkWaitForFences");
             vkResetFences(device.dev, 1, &fences[slot]);
             vkResetCommandBuffer(cmds[slot], 0);
             VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             vkBeginCommandBuffer(cmds[slot], &bi);
-            t->record(cmds[slot], n, issued);
+            t->record(cmds[slot], n, first);
             vkEndCommandBuffer(cmds[slot]);
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.commandBufferCount = 1;
             si.pCommandBuffers = &cmds[slot];
             check(vkQueueSubmit(device.queue, 1, &si, fences[slot]), "vkQueueSubmit");
-            issued += n;
+            slot ^= 1;
         };
         auto wait_all = [&]() { check(vkWaitForFences(device.dev, 2, fences, VK_TRUE, UINT64_MAX), "vkWaitForFences"); };
-        auto ms_since = [](Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); };
-        const double totalMs = warmupMs + durationMs;
-        const auto runStart = Clock::now();
-
-        // Calibrate: one batch at a time, doubling until a batch takes 2 ms.
-        uint32_t batch = 1;
-        for (;;) {
-            const auto t0 = Clock::now();
-            submit(0, batch);
-            wait_all();
-            const double ms = ms_since(t0);
-            if (ms >= 2.0 || batch >= kMaxBatch || g_cancel) {
-                batch = static_cast<uint32_t>(std::max(1.0, std::min<double>(kMaxBatch, batch * kBatchTargetMs / std::max(ms, 0.01))));
-                break;
-            }
-            batch *= 2;
-        }
-        // Warm-up (clocks ramp up here); then size batches from its rate.
-        int slot = 0;
-        const auto warmStart = Clock::now();
-        uint64_t warmIssued = issued;
-        while (!g_cancel && ms_since(warmStart) < warmupMs) {
-            submit(slot, batch);
-            slot ^= 1;
-            g_progress = static_cast<int>(1000.0 * std::min(1.0, ms_since(runStart) / totalMs));
-        }
-        wait_all();
-        const double warmMs = ms_since(warmStart);
-        if (warmupMs > 0 && warmMs > 0.0 && issued > warmIssued) {
-            const double perMs = static_cast<double>(issued - warmIssued) / warmMs;
-            batch = static_cast<uint32_t>(std::max(1.0, std::min<double>(kMaxBatch, perMs * kBatchTargetMs)));
-        }
-        // Measure: two batches in flight, so the GPU never idles between them.
-        const auto start = Clock::now();
-        uint64_t iterations = 0;
-        while (!g_cancel && ms_since(start) < durationMs) {
-            submit(slot, batch);
-            slot ^= 1;
-            iterations += batch;
-            g_progress = static_cast<int>(1000.0 * std::min(1.0, (warmupMs + ms_since(start)) / totalMs));
-        }
-        wait_all();
-        const double seconds = ms_since(start) / 1000.0;
-        g_progress = 1000;
+        const SyntheticTiming timing = time_synthetic(warmupMs, durationMs, submit, wait_all);
+        const uint64_t iterations = timing.iterations;
+        const double seconds = timing.seconds;
+        const uint32_t batch = timing.batch;
         for (auto f : fences) vkDestroyFence(device.dev, f, nullptr);
         vkFreeCommandBuffers(device.dev, device.pool, 2, cmds);
 

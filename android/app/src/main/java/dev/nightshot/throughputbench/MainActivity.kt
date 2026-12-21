@@ -44,6 +44,8 @@ class MainActivity : ComponentActivity() {
     private var cooldownSeconds by mutableIntStateOf(4)
     private var cpuRunModeIndex by mutableIntStateOf(0)
     private var memoryScopeSelection by mutableIntStateOf(0)
+    // GPU benchmark API: 0 Vulkan, 1 OpenGL ES (BenchmarkNative.GPU_API_*). Persisted.
+    private var gpuApi = BenchmarkNative.GPU_API_VULKAN
     private var memoryCpuSelection by mutableIntStateOf(0)
     private var memoryTestSelection by mutableIntStateOf(0)
     private var developerCpuSelection by mutableIntStateOf(0)
@@ -312,6 +314,8 @@ class MainActivity : ComponentActivity() {
             .getInt("cpu_cooldown_seconds", 4).coerceIn(0, 10)
         scoreBuilderDelaySeconds = getSharedPreferences("app_settings", MODE_PRIVATE)
             .getInt("score_builder_delay_seconds", 0).coerceIn(0, 600)
+        gpuApi = getSharedPreferences("app_settings", MODE_PRIVATE)
+            .getInt("gpu_api", BenchmarkNative.GPU_API_VULKAN).coerceIn(0, 1)
         scoreBuilderCpuId = getSharedPreferences("score_builder", MODE_PRIVATE).getInt("target_cpu", -1).takeIf { it >= 0 }
         scoreBuilderLastCompletedAtMs = scoreBuilderPreferences().getLong("last_completed_at_wall_ms", 0L)
         loadScoreBuilderBest()
@@ -889,23 +893,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun gpuApiName(api: Int = gpuApi) = if (api == BenchmarkNative.GPU_API_OPENGL) "OpenGL ES" else "Vulkan"
+
     private fun buildGpuHome() {
-        addText("Six GPU tests · Vulkan", 20f)
+        addText("Six GPU tests · Vulkan or OpenGL ES", 20f)
         addText("Geometry, texture & fill, shader math, compute, memory bandwidth and the Sakura scene: a cherry tree in spring with grass, blossoms, falling petals, shadows, a reflecting pond, sun shafts and bloom. Everything renders offscreen, so the display and vsync do not limit the result. About a minute.", 13f)
+        addChoice("Graphics API", listOf("Vulkan", "OpenGL ES"), gpuApi) { picked ->
+            if (picked != gpuApi) {
+                gpuApi = picked
+                getSharedPreferences("app_settings", MODE_PRIVATE).edit().putInt("gpu_api", picked).apply()
+                buildHome(HomeSection.GPU)
+            }
+        }
+        addText("Both APIs run the same tests and shaders and are scored against the same reference, so their scores compare directly.", 12f)
+        BenchmarkNative.setGpuApi(gpuApi)
         val info = try { JSONObject(BenchmarkNative.getGpuInfo()) } catch (_: Exception) { JSONObject() }
         val devices = info.optJSONArray("devices")
         val device = devices?.optJSONObject(info.optInt("defaultDevice", 0))
         if (!info.optBoolean("ok", false) || device == null) {
-            addText("Vulkan is not available on this device: ${info.optString("error", "no GPU found")}", 13f, warning = true)
+            addText("${gpuApiName()} is not available on this device: ${info.optString("error", "no GPU found")}", 13f, warning = true)
             return
         }
         addInfoLine("GPU", device.optString("name"))
         // Mesa reports a short "Mesa x.y"; Qualcomm/ARM put whole build logs in driverInfo.
         val driverInfo = device.optString("driverInfo")
         addInfoLine("Driver", if (driverInfo.isNotBlank() && driverInfo.length <= 40) driverInfo else device.optString("driverName"))
-        addInfoLine("Vulkan", device.optString("apiVersion"))
+        addInfoLine(gpuApiName(), device.optString("apiVersion"))
         addAction("Run GPU benchmark", primary = true) { startGpuBenchmark() }
-        addAction("Watch the scene") { startActivity(android.content.Intent(this, GpuSceneActivity::class.java)) }
+        addAction("Watch the scene") {
+            startActivity(android.content.Intent(this, GpuSceneActivity::class.java).putExtra(GpuSceneActivity.EXTRA_API, gpuApi))
+        }
         addText("Watch mode flies once through the Sakura scene on screen with a live fps counter. It is limited by the display and is not scored.", 12f)
     }
 
@@ -916,7 +933,9 @@ class MainActivity : ComponentActivity() {
         if (running) return
         running = true
         cancelRequested = false
-        baseLayout("GPU benchmark")
+        val api = gpuApi
+        BenchmarkNative.setGpuApi(api)
+        baseLayout("GPU benchmark · ${gpuApiName(api)}")
         val count = BenchmarkNative.getGpuTestCount()
         val names = (0 until count).map { BenchmarkNative.getGpuTestName(it) }
         val weights = (0 until count).map { if (it == count - 1) GPU_WARMUP_MS + GPU_DURATION_MS else GPU_TEST_WARMUP_MS + GPU_TEST_DURATION_MS }
@@ -971,7 +990,7 @@ class MainActivity : ComponentActivity() {
             running = false
             poller.interrupt()
             runOnUiThread {
-                showGpuResult(rows, device, cancelled)
+                showGpuResult(rows, device, cancelled, api)
             }
         }
     }
@@ -985,7 +1004,7 @@ class MainActivity : ComponentActivity() {
         return if (unit == "bytes/s") "$number ${prefixes[p]}B/s" else if (p == 0) "$number $unit" else "$number ${prefixes[p]} $unit"
     }
 
-    private fun showGpuResult(rows: List<GpuRow>, device: String, cancelled: Boolean) {
+    private fun showGpuResult(rows: List<GpuRow>, device: String, cancelled: Boolean, api: Int) {
         baseLayout("GPU benchmark results")
         if (cancelled || rows.isEmpty()) {
             addText(if (cancelled) "Benchmark cancelled" else "GPU benchmark failed", 16f, warning = true)
@@ -997,6 +1016,7 @@ class MainActivity : ComponentActivity() {
         addText(if (total > 0.0) String.format(Locale.ROOT, "GPU score %.0f", total) else "GPU score: not calibrated", 28f)
         addText("1000 = Galaxy S24 Ultra on every test", 12f)
         addInfoLine("GPU", device)
+        addInfoLine("API", gpuApiName(api))
         for (row in rows) {
             val value = if (row.ok) formatGpuThroughput(row.throughput, row.unit) else "failed: ${row.error}"
             addInfoLine(row.name, if (row.ok && row.score > 0.0) String.format(Locale.ROOT, "%s · %.0f", value, row.score) else value)

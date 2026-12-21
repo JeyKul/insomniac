@@ -40,6 +40,7 @@ struct GpuInfo {
     std::string error;
 };
 
+// Devices of the currently selected API (ins_gpu_set_api).
 inline GpuInfo gpu_info() {
     Json r(ins_gpu_get_info());
     GpuInfo info;
@@ -49,6 +50,32 @@ inline GpuInfo gpu_info() {
     for (const Json& d : r.objects("index"))
         info.devices.push_back({static_cast<int>(d.num("index")), d.str("name"), d.str("type")});
     return info;
+}
+
+// Every runnable (API, device) pair, Vulkan devices first: what the GUIs
+// offer in their GPU list. The default is Vulkan's default device, or OpenGL
+// when there is no Vulkan driver. Leaves the API selection at Vulkan.
+struct GpuChoice {
+    int api;
+    int device;
+    std::string label;  // "Vulkan · Adreno 750 · integrated"
+    bool isDefault;
+};
+
+inline std::vector<GpuChoice> gpu_choices() {
+    std::vector<GpuChoice> out;
+    for (int api : {INS_GPU_API_VULKAN, INS_GPU_API_OPENGL}) {
+        ins_gpu_set_api(api);
+        const GpuInfo info = gpu_info();
+        for (const auto& d : info.devices) {
+            std::string label = std::string(ins_gpu_api_name(api)) + " · " + d.name;
+            if (api == INS_GPU_API_VULKAN) label += " · " + d.type;
+            out.push_back({api, d.index, label, false});
+        }
+    }
+    ins_gpu_set_api(INS_GPU_API_VULKAN);
+    if (!out.empty()) out.front().isDefault = true;
+    return out;
 }
 
 // Runs the scene and calls progress(0..1) every 200 ms meanwhile.

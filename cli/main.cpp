@@ -23,6 +23,7 @@ using insfe::geomean;
 using insfe::sleep_ms;
 
 struct GpuOptions {
+    int api = 0;  // INS_GPU_API_VULKAN / INS_GPU_API_OPENGL
     int device = -1;
     bool onscreen = false;
     int width = 1920;
@@ -51,8 +52,8 @@ void usage() {
         "  info                 CPU and memory inventory (JSON)\n"
         "  memory               cache sweep + STREAM bandwidth\n"
         "  workload <id>        one workload, raw JSON (use --cpu for single-core)\n"
-        "  gpu                  Sakura GPU scene (Vulkan); see gpu options below\n"
-        "  gpu-info             list Vulkan devices (JSON)\n"
+        "  gpu                  Sakura GPU scene; see gpu options below\n"
+        "  gpu-info             list GPU devices for the selected API (JSON)\n"
         "  gpu-suite            all six GPU subtests with scores\n"
         "  gpu-test <n>         one GPU subtest (0 geometry .. 5 scene), JSON\n\n"
         "options:\n"
@@ -62,6 +63,7 @@ void usage() {
         "  --json <file>        write all raw results to a file\n"
         "  -q, --quiet\n\n"
         "gpu options:\n"
+        "  --api <vulkan|opengl> graphics API (default vulkan; opengl = GL 4.3 / GLES 3.1)\n"
         "  --device <n>         GPU index from gpu-info (default: discrete GPU first)\n"
         "  --onscreen           present to a window (not comparable; default offscreen)\n"
         "  --res <WxH>          render resolution (default 1920x1080, used for scores)\n"
@@ -189,6 +191,12 @@ int main(int argc, char** argv) {
         else if (a == "-q" || a == "--quiet") o.quiet = true;
         else if (a == "--quick") { o.warmupMs = 200; o.cooldownMs = 0; }  // smoke testing only
         else if (a == "--device") g.device = std::atoi(next());
+        else if (a == "--api") {
+            const std::string api = next();
+            if (api == "opengl" || api == "gl") g.api = 1;
+            else if (api == "vulkan" || api == "vk") g.api = 0;
+            else { usage(); return 2; }
+        }
         else if (a == "--onscreen") g.onscreen = true;
         else if (a == "--offscreen") g.onscreen = false;
         else if (a == "--res") { if (std::sscanf(next(), "%dx%d", &g.width, &g.height) != 2) { usage(); return 2; } }
@@ -208,6 +216,7 @@ int main(int argc, char** argv) {
     }
     if (command == "memory") return run_memory();
 #ifdef INS_HAVE_GPU
+    ins_gpu_set_api(g.api == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
     if (command == "gpu-info") {
         Json r(ins_gpu_get_info());
         std::printf("%s\n", r.text.c_str());
@@ -233,11 +242,12 @@ int main(int argc, char** argv) {
                         r.flag("ok") ? "" : ("  FAILED: " + r.str("error")).c_str());
             std::fflush(stdout);
         }
-        std::printf("GPU score %.0f (%s)\n", insfe::geomean(scores), INS_GPU_SCORE_VERSION);
+        std::printf("GPU score %.0f (%s, %s)\n", insfe::geomean(scores), INS_GPU_SCORE_VERSION,
+                    ins_gpu_api_name(ins_gpu_get_api()));
         return 0;
     }
     if (command == "gpu") {
-        std::printf("Sakura GPU scene · Vulkan · %dx%d · %s\n", g.width, g.height,
+        std::printf("Sakura GPU scene · %s · %dx%d · %s\n", ins_gpu_api_name(ins_gpu_get_api()), g.width, g.height,
                     g.onscreen ? "onscreen (not comparable)" : "offscreen");
         Json r(ins_gpu_run_scene(g.device, g.width, g.height, 3000, g.durationMs, g.onscreen ? 1 : 0, nullptr, g.dump));
         const bool closedEarly = r.str("error") == "window_closed" && r.num("frames", 0) > 0;
