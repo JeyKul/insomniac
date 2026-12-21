@@ -49,6 +49,13 @@ INS_JNI(jstring, runMemoryWorkload)(JNIEnv* env, jobject, jint kernel, jint thre
                                              perThreadArrays == JNI_TRUE ? 1 : 0));
 }
 
+INS_JNI(jstring, resultProof)(JNIEnv* env, jobject, jstring seed) {
+    const char* text = env->GetStringUTFChars(seed, nullptr);
+    jstring result = take(env, ins_result_proof(text));
+    env->ReleaseStringUTFChars(seed, text);
+    return result;
+}
+
 INS_JNI(jstring, runLatencyPoint)(JNIEnv* env, jobject, jint targetCpu, jlong bytes) {
     return take(env, ins_run_latency_point(targetCpu, bytes));
 }

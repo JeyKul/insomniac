@@ -3,8 +3,10 @@
 // the single-core suite on the strongest core, scored against the Nokia 8.
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
+#include "insomniac_result.hpp"
 #ifdef INS_HAVE_GPU
 #include "insomniac/insomniac_gpu.h"
+#include "insomniac_gpu_frontend.hpp"
 #endif
 
 #include <algorithm>
@@ -40,6 +42,7 @@ struct Options {
     int warmupMs = 2000;
     int durationMs = 2000;
     const char* jsonPath = nullptr;
+    const char* resultPath = nullptr;  // signed-proof result file for the bot
     bool quiet = false;
 };
 
@@ -52,6 +55,7 @@ void usage() {
         "  info                 CPU and memory inventory (JSON)\n"
         "  memory               cache sweep + STREAM bandwidth\n"
         "  workload <id>        one workload, raw JSON (use --cpu for single-core)\n"
+        "  proof <seed>         result-file proof checksums for a seed (JSON)\n"
         "  gpu                  Sakura GPU scene; see gpu options below\n"
         "  gpu-info             list GPU devices for the selected API (JSON)\n"
         "  gpu-suite            all six GPU subtests with scores\n"
@@ -61,6 +65,7 @@ void usage() {
         "  --cpu <id>           single-core CPU (default: strongest profiled core)\n"
         "  --cooldown <s>       rest between subtests, 0-10 (default 4, same as app)\n"
         "  --json <file>        write all raw results to a file\n"
+        "  --result <file>      write a result file for the Telegram bot (run, gpu-suite)\n"
         "  -q, --quiet\n\n"
         "gpu options:\n"
         "  --api <vulkan|opengl> graphics API (default vulkan; opengl = GL 4.3 / GLES 3.1)\n"
@@ -85,12 +90,14 @@ void print_row(int id, double throughput, double score, const std::string& note)
 struct ConsoleSink : insfe::CpuRunSink {
     bool quiet = false;
     std::string rawDoc;
+    insfe::ResultFile result;
     const char* lastPhase = "";
     void status(const std::string& text) override {
         if (!quiet) std::fprintf(stderr, "\r\033[K%s", text.c_str());
     }
     void progress(double) override {}
-    void row(const char* phase, int w, double t, double s, bool, const std::string& note) override {
+    void row(const char* phase, int w, double t, double s, bool ok, const std::string& note) override {
+        result.add_cpu_row(phase, w, t, s, ok);
         if (!quiet) std::fprintf(stderr, "\r\033[K");
         if (std::strcmp(phase, lastPhase) != 0) {
             std::printf("%s\n", phase);
@@ -129,6 +136,12 @@ int run_suite(const Options& o) {
     if (o.single && o.multi) std::printf("   ·   ");
     if (o.multi) std::printf("Multi-core %.0f", r.multiScore);
     std::printf("   (Nokia 8 / Snapdragon 835 multi-core = 800)%s\n", r.valid ? "" : "  [RESULT INVALID]");
+    if (o.resultPath) {
+        sink.result.frontend = "cli";
+        sink.result.set_cpu_scores(r.singleScore, r.multiScore, o.cooldownMs);
+        if (sink.result.write(o.resultPath)) std::printf("Result file: %s\n", o.resultPath);
+        else std::fprintf(stderr, "cannot write %s\n", o.resultPath);
+    }
 
     if (o.jsonPath) {
         const std::string doc = "{\"engine\":\"" + std::string(ins_engine_version()) + "\",\"platform\":\"" +
@@ -175,6 +188,7 @@ int main(int argc, char** argv) {
     std::string command = "run";
     GpuOptions g;
     int workload = -1;
+    std::string proofSeed;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
@@ -188,6 +202,7 @@ int main(int argc, char** argv) {
         else if (a == "--cpu") o.cpu = std::atoi(next());
         else if (a == "--cooldown") o.cooldownMs = std::max(0, std::min(10, std::atoi(next()))) * 1000;
         else if (a == "--json") o.jsonPath = next();
+        else if (a == "--result") o.resultPath = next();
         else if (a == "-q" || a == "--quiet") o.quiet = true;
         else if (a == "--quick") { o.warmupMs = 200; o.cooldownMs = 0; }  // smoke testing only
         else if (a == "--device") g.device = std::atoi(next());
@@ -204,6 +219,7 @@ int main(int argc, char** argv) {
         else if (a == "--dump") g.dump = next();
         else if (a == "run" || a == "info" || a == "memory" || a == "gpu" || a == "gpu-info") command = a;
         else if (a == "workload") { command = a; workload = std::atoi(next()); }
+        else if (a == "proof") { command = a; proofSeed = next(); }
         else if (a == "gpu-test") { command = a; workload = std::atoi(next()); }
         else if (a == "gpu-suite") command = a;
         else { usage(); return 2; }
@@ -215,6 +231,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (command == "memory") return run_memory();
+    if (command == "proof") {
+        std::printf("%s\n", Json(ins_result_proof(proofSeed.c_str())).text.c_str());
+        return 0;
+    }
 #ifdef INS_HAVE_GPU
     ins_gpu_set_api(g.api == 1 ? INS_GPU_API_OPENGL : INS_GPU_API_VULKAN);
     if (command == "gpu-info") {
@@ -230,6 +250,11 @@ int main(int argc, char** argv) {
     }
     if (command == "gpu-suite") {
         std::vector<double> scores;
+        insfe::ResultFile result;
+        result.kind = "gpu";
+        result.frontend = "cli";
+        result.scoreVersion = INS_GPU_SCORE_VERSION;
+        result.api = ins_gpu_get_api() == INS_GPU_API_OPENGL ? "opengl" : "vulkan";
         for (int t = 0; t < INS_GPU_TEST_COUNT; ++t) {
             const bool scene = t == INS_GPU_TEST_COUNT - 1;
             if (t) sleep_ms(3000);  // same rests as the GUIs
@@ -238,12 +263,19 @@ int main(int argc, char** argv) {
             const double tp = r.num("throughput", 0.0);
             const double score = r.flag("ok") ? ins_gpu_score(t, tp) : 0.0;
             scores.push_back(score);
+            if (result.gpuName.empty()) result.gpuName = insfe::gpu_result_device(r).str("name");
+            result.tests.push_back({"gpu", t, ins_gpu_test_name(t), ins_gpu_test_unit(t), tp, score, r.flag("ok")});
             std::printf("%-16s %12.4g %-15s score %6.0f%s\n", ins_gpu_test_name(t), tp, ins_gpu_test_unit(t), score,
                         r.flag("ok") ? "" : ("  FAILED: " + r.str("error")).c_str());
             std::fflush(stdout);
         }
         std::printf("GPU score %.0f (%s, %s)\n", insfe::geomean(scores), INS_GPU_SCORE_VERSION,
                     ins_gpu_api_name(ins_gpu_get_api()));
+        if (o.resultPath) {
+            result.scores = {{"gpu", insfe::geomean(scores)}};
+            if (result.write(o.resultPath)) std::printf("Result file: %s\n", o.resultPath);
+            else std::fprintf(stderr, "cannot write %s\n", o.resultPath);
+        }
         return 0;
     }
     if (command == "gpu") {

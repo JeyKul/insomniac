@@ -50,6 +50,9 @@ object BenchmarkNative {
     external fun getGpuTestName(test: Int): String
     external fun getGpuTestUnit(test: Int): String
     external fun gpuScore(test: Int, throughput: Double): Double
+    /** Result-file proof: fixed-iteration workload checksums for [seed] (see insomniac.h). */
+    external fun resultProof(seed: String): String
+
     /** Dependent random pointer-chase latency over [bytes] on [targetCpu]. */
     external fun runLatencyPoint(targetCpu: Int, bytes: Long): String
 }

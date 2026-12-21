@@ -822,10 +822,21 @@ public:
     uint64_t sink() const { return sink_; }
     int aesImplementation() const { return aesImplementation_; }
 
+    // Result proofs: run exactly `iterations` passes of the workload loop
+    // instead of running until a deadline, so the output is reproducible.
+    void setIterationBudget(uint64_t iterations) { iterationBudget_ = iterations; }
+
 private:
     int id_;
     uint64_t seed_;
     uint64_t sink_ = 0;
+    uint64_t iterationBudget_ = 0;  // 0: timed (benchmark runs)
+    uint64_t iterationsDone_ = 0;
+
+    bool keepRunning(Clock::time_point end) {
+        if (iterationBudget_ == 0) return Clock::now() < end;
+        return iterationsDone_++ < iterationBudget_;
+    }
     static constexpr int kVideoWidth = 320;
     static constexpr int kVideoHeight = 176;
     static constexpr int kVideoFrameCount = 3;
@@ -1070,7 +1081,7 @@ private:
         const size_t pixels = static_cast<size_t>(kVideoWidth) * kVideoHeight;
         uint64_t encodedPixels = 0;
         uint64_t frameNumber = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             for (int frame = 0; frame < kVideoFrameCount; ++frame) {
                 const uint8_t* source = videoFrames_.data() + static_cast<size_t>(frame) * pixels;
                 sink_ ^= encodeVideoFrame(source, frameNumber++);
@@ -1205,7 +1216,7 @@ private:
 
     uint64_t runRouteOptimizer(Clock::time_point end) {
         uint64_t solved = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             const uint64_t result = solveMinCostFlow();
             if (result == 0) break;
             sink_ ^= result;
@@ -1230,7 +1241,7 @@ private:
         uint64_t encryptedBytes = 0;
         uint64_t pass = 0;
         constexpr size_t blocks = kAesBytes / 16U;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             aes256_ctr_xor(aesImplementation_, aesRoundKeys_.data(), seed_, seed_ + pass,
                            aesPlain_.data(), aesCipher_.data(), blocks);
             // Consume the whole ciphertext with an inexpensive, vectorisable
@@ -1315,7 +1326,7 @@ private:
         uint64_t renderedPixels = 0;
         const Vec3d camera{0.0, 0.0, -12.0};
         const double aspect = static_cast<double>(kImageWidth) / kImageHeight;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             for (int y = 0; y < kImageHeight; ++y) {
                 for (int x = 0; x < kImageWidth; ++x) {
                     const double sx = (2.0 * (static_cast<double>(x) + 0.5) / kImageWidth - 1.0) * aspect;
@@ -1371,7 +1382,7 @@ private:
         const uint64_t pairCount = static_cast<uint64_t>(kParticleCount) *
                                    static_cast<uint64_t>(kParticleCount - 1) / 2ULL;
         uint64_t interactions = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             double energyAccumulator = 0.0;
             for (int step = 0; step < kMdStepsPerBatch; ++step) {
                 std::fill(forces_.begin(), forces_.end(), Vec3d{});
@@ -1484,7 +1495,7 @@ private:
         constexpr float omega = 1.12f;
         constexpr size_t cells = static_cast<size_t>(kLbmX) * kLbmY * kLbmZ;
         uint64_t cellUpdates = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             const std::vector<float>& source = lbmPopA_;
             std::vector<float>& destination = lbmPopB_;
             for (size_t cell = 0; cell < cells; ++cell) {
@@ -1612,7 +1623,7 @@ private:
         constexpr size_t cells = static_cast<size_t>(kTensorX) * kTensorY * kTensorZ;
         constexpr double dt = 0.0015;
         uint64_t fieldCellUpdates = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             computeTensorDerivatives(tensorState_, tensorDerivative_);
             for (int f = 0; f < kTensorFields; ++f) {
                 const auto& state = tensorState_[static_cast<size_t>(f)];
@@ -1758,7 +1769,7 @@ private:
     uint64_t runFiniteElementTomography(Clock::time_point end) {
         uint64_t dofIterations = 0;
         int sourceIndex = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             dofIterations += solveFiniteElementSource(sourceIndex);
             sourceIndex = (sourceIndex + 1) % static_cast<int>(femRightHandSides_.size());
         }
@@ -1920,7 +1931,7 @@ private:
         // batch is ~50-200 us, so the runner still rechecks placement and
         // cancellation often.
         constexpr uint32_t kEventBatch = 256;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             uint32_t batch = 0;
             while (batch < kEventBatch) {
                 if (networkHeap_.empty()) resetNetworkScenario();
@@ -1973,7 +1984,7 @@ private:
         if (!deflaterReady_ || !inflaterReady_) return 0;
         const uInt inputBytes = static_cast<uInt>(compressionInput_.size());
         uint64_t processedBytes = 0;
-        while (Clock::now() < end) {
+        while (keepRunning(end)) {
             if (deflateReset(&deflater_) != Z_OK) break;
             deflater_.next_in = const_cast<Bytef*>(compressionInput_.data());
             deflater_.avail_in = inputBytes;

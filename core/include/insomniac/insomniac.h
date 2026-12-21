@@ -62,6 +62,19 @@ char* ins_run_memory_workload(int kernel, int threads, int durationMs, int targe
  * (targetCpu < 0: wherever the scheduler places it). */
 char* ins_run_latency_point(int targetCpu, long long bytes);
 
+/* Result proof: runs every workload for a fixed number of iterations on a
+ * dataset derived from `seed` (any string, e.g. a result's payload hash) and
+ * returns the output checksums: {"proofVersion":1,"seed":..,"workloads":
+ * [{"id":0,"iterations":n,"digest":"<16 hex>"},..],"ms":..}. Same seed, same
+ * digests on every platform for the integer and crypto workloads
+ * (INS_PROOF_PORTABLE_MASK); floating-point digests can differ between
+ * CPU architectures (FMA contraction). */
+#define INS_PROOF_VERSION 1
+/* Workloads whose proof digests are bit-identical on x86-64 and arm64
+ * (integer and crypto: video, route planning, AES, network, compression). */
+#define INS_PROOF_PORTABLE_MASK 0x307
+char* ins_result_proof(const char* seed);
+
 void ins_free(char* json);
 
 #ifdef __cplusplus

@@ -208,6 +208,37 @@ char* ins_run_memory_workload(int kernel, int threads, int durationMs, int targe
                               int perThreadArrays) {
     return dup_json(impl_runMemoryWorkload(kernel, threads, durationMs, targetCpu, arrayBytes, perThreadArrays != 0));
 }
+char* ins_result_proof(const char* seed) {
+    // Iterations per workload: about 0.1-0.3 s each on a phone big core.
+    constexpr uint64_t kIterations[INS_WORKLOAD_COUNT] = {4, 400, 2000, 8, 8, 4, 4, 4, 400, 4};
+    const std::string text = seed ? seed : "";
+    const auto start = Clock::now();
+    std::ostringstream json;
+    json << "{\"proofVersion\":" << INS_PROOF_VERSION << ",\"seed\":\"";
+    for (char c : text)
+        if (c != '"' && c != '\\' && static_cast<unsigned char>(c) >= 0x20) json << c;
+    json << "\",\"workloads\":[";
+    for (int w = 0; w < INS_WORKLOAD_COUNT; ++w) {
+        // FNV-1a 64 of "<seed>:<workload>" gives the dataset seed.
+        uint64_t h = 1469598103934665603ULL;
+        const std::string key = text + ":" + std::to_string(w);
+        for (unsigned char c : key) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        CpuSuiteWorkload workload(w, h);
+        workload.setIterationBudget(kIterations[w]);
+        const uint64_t units = workload.runUntil(Clock::time_point::max());
+        const uint64_t digest = workload.sink() ^ (units * 0x9E3779B97F4A7C15ULL);
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(digest));
+        json << (w ? "," : "") << "{\"id\":" << w << ",\"iterations\":" << kIterations[w] << ",\"units\":" << units
+             << ",\"digest\":\"" << hex << "\"}";
+    }
+    json << "],\"ms\":" << std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count() << "}";
+    return dup_json(json.str());
+}
+
 char* ins_run_latency_point(int targetCpu, long long bytes) {
     return dup_json(impl_runLatencyPoint(targetCpu, bytes));
 }
