@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.7-alpha.2 — result files, Android 5.0+
+
+- Android now runs from Android 5.0 (API 21) instead of 7.0. Vulkan exists from Android 7, so older phones run the GPU suite on OpenGL ES 3.1 (the default there). Arrow glyphs that Android 5 fonts lack are now vector icons.
+- "Share result file" on CPU and GPU results: a readable `*.insomniac.json` for the Insomniac Telegram bot, with the engine proof of its exact payload and, from Android 7, a hardware key attestation (official app, key in TEE/StrongBox; unlocked bootloaders work and are tagged). See docs/RESULT_FORMAT.md. The CLI writes the same file with `--result <file>`.
+- The GPU results screen uses the same score cards as the CPU results.
+- Results the bot accepts are published at https://jeykul.github.io/insomniac-results/.
+
 ## GPU benchmark: selectable OpenGL backend
 
 - New OpenGL backend for the GPU benchmark: OpenGL ES 3.1 on Android, OpenGL 4.3 core on Windows and Linux (Linux falls back to ES 3.1 when there is no desktop GL). It runs the same six tests as Vulkan: geometry, texture & fill, shader math, compute, bandwidth and the Sakura scene.

@@ -315,7 +315,9 @@ class MainActivity : ComponentActivity() {
         scoreBuilderDelaySeconds = getSharedPreferences("app_settings", MODE_PRIVATE)
             .getInt("score_builder_delay_seconds", 0).coerceIn(0, 600)
         gpuApi = getSharedPreferences("app_settings", MODE_PRIVATE)
-            .getInt("gpu_api", BenchmarkNative.GPU_API_VULKAN).coerceIn(0, 1)
+            // Vulkan exists from Android 7; older phones start on OpenGL ES.
+            .getInt("gpu_api", if (Build.VERSION.SDK_INT >= 24) BenchmarkNative.GPU_API_VULKAN else BenchmarkNative.GPU_API_OPENGL)
+            .coerceIn(0, 1)
         scoreBuilderCpuId = getSharedPreferences("score_builder", MODE_PRIVATE).getInt("target_cpu", -1).takeIf { it >= 0 }
         scoreBuilderLastCompletedAtMs = scoreBuilderPreferences().getLong("last_completed_at_wall_ms", 0L)
         loadScoreBuilderBest()

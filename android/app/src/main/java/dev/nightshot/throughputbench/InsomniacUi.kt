@@ -368,7 +368,7 @@ private fun ChoiceControl(item: UiElement.Choice) {
         Box {
             OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                 Text(selected, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("⌄", fontSize = 18.sp)
+                Icon(painterResource(R.drawable.ic_expand_more_24), contentDescription = null, modifier = Modifier.size(20.dp))
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                 item.options.forEachIndexed { index, option ->
@@ -463,7 +463,13 @@ private fun ScoreLaneCard(lane: UiScoreLane) {
             Text(lane.score, color = Color.White, style = MaterialTheme.typography.displaySmall, fontWeight = FontWeight.Black)
             Text(lane.label, color = Color.White, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
             if (lane.subtitle.isNotBlank()) Text(lane.subtitle, color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelSmall)
-            Text(if (expanded) "Hide breakdown  ▴" else "View breakdown  ▾", color = Color.White.copy(alpha = 0.9f), style = MaterialTheme.typography.labelMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (expanded) "Hide breakdown" else "View breakdown", color = Color.White.copy(alpha = 0.9f), style = MaterialTheme.typography.labelMedium)
+                Icon(
+                    painterResource(if (expanded) R.drawable.ic_expand_less_24 else R.drawable.ic_expand_more_24),
+                    contentDescription = null, tint = Color.White.copy(alpha = 0.9f), modifier = Modifier.size(18.dp)
+                )
+            }
             AnimatedVisibility(expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
                     lane.categories.forEach { category -> ScoreCategoryCard(category) }

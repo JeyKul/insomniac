@@ -67,7 +67,8 @@ object ResultFile {
         val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
         val seed = hash.joinToString("") { "%02x".format(it) }
         val proof = BenchmarkNative.resultProof(seed)
-        val attestation = try { attest(bytes, hash) } catch (_: Exception) { null }
+        // Key attestation needs Android 7; older phones export the proof only (status "checked").
+        val attestation = if (Build.VERSION.SDK_INT >= 24) try { attest(bytes, hash) } catch (_: Exception) { null } else null
         val text = buildString {
             append("{\n  \"format\": \"insomniac-result/1\",\n  \"payload\": ")
             append(payload)
@@ -92,6 +93,7 @@ object ResultFile {
         context.startActivity(Intent.createChooser(send, "Send result to the Insomniac bot"))
     }
 
+    @androidx.annotation.RequiresApi(24)
     private fun attest(payload: ByteArray, challenge: ByteArray): String {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         var strongBox = false
