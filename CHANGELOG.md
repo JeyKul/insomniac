@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.7-alpha.6 — Score Builder queue, desktop result files
+
+- Score Builder: Run all 20 (single core, then multi core), Run all single, Run all multi, with the rest period between queued runs and a Stop button. Runs stay on the Score Builder screen, so the list no longer jumps to the top.
+- Windows and Linux GUIs: Save results writes a readable report (throughput like 3.22 G pixels/s) and, after a complete run, the .insomniac.json result file for @ins0_mniacbot. New Send to Telegram button opens the bot and shows the file.
+
 ## 0.9.7-alpha.5 — Send to Telegram
 
 - "Send to Telegram" on CPU, GPU, memory and Score Builder results: hands the result file to Telegram (only Telegram apps, forks included). The first tap opens the @ins0_mniacbot chat so it can be started; Telegram cannot preselect a chat, so you pick the bot from the list. "Share result file" stays for everything else.
