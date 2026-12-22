@@ -319,11 +319,16 @@ inline SystemDetails collect_system_details() {
     if (s.board.empty()) s.board = hardware;
     s.firmware = trim(read_file("/sys/class/dmi/id/bios_vendor") + " " + read_file("/sys/class/dmi/id/bios_version"));
     {
+        // Exynos: soc_id "EXYNOS2200" (machine is the board name); Qualcomm: soc_id is a
+        // number and machine the platform ("PINEAPPLE" = SM8650). Never the soc0 serial.
         const std::string family = read_file("/sys/devices/soc0/family"), id = read_file("/sys/devices/soc0/soc_id"),
-                          rev = read_file("/sys/devices/soc0/revision");
-        s.soc = trim(family + " " + (id.find_first_not_of("0123456789") == std::string::npos && !family.empty() ? "" : id) +
-                     (rev.empty() ? "" : " rev " + rev));
-        if (s.soc == "rev " + rev) s.soc.clear();
+                          machine = read_file("/sys/devices/soc0/machine"), rev = read_file("/sys/devices/soc0/revision");
+        const bool numeric = !id.empty() && id.find_first_not_of("0123456789") == std::string::npos;
+        std::string name = numeric ? machine + " (" + id + ")" : id;
+        if (numeric && machine.empty()) name = id;
+        for (const std::string& part : {family, name, rev.empty() ? std::string() : "rev " + rev})
+            if (!part.empty()) s.soc += (s.soc.empty() ? "" : " ") + part;
+        if (family.empty() && id.empty()) s.soc.clear();
     }
 
     // Topology: physical cores, packages.
