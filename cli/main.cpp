@@ -164,40 +164,14 @@ int run_suite(const Options& o) {
 int run_memory(const char* resultPath) {
     std::printf("%s\n", Json(ins_get_memory_info()).text.c_str());
     const int threads = insfe::cpu_count();
-    insfe::ResultFile result;
-    result.kind = "memory";
-    result.frontend = "cli";
-    result.mode = "multi";
-    result.scoreVersion = "MEM-TB-6.3";
-    std::vector<std::pair<std::string, double>> stream;
-    double cachePeak = 0.0;
-    std::vector<std::pair<long long, double>> latency;
+    insfe::MemoryResultBuilder result(threads, "cli");
     const int latencyCpu = insfe::pick_single_core_cpu();
     const auto plans = insfe::memory_plans(true, true, true);
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto& plan = plans[i];
         if (i && insfe::memory_rest_between(plans[i - 1], plan)) sleep_ms(insfe::kMemoryRestMs);
         Json r = insfe::run_memory_plan(plan, threads, -1, latencyCpu);
-        const bool isLatency = std::string(plan.category) == "LATENCY";
-        const double value = isLatency ? r.num("latencyNs", 0.0) : r.num("throughputBytesPerSec", 0.0);
-        if (r.flag("ok") && value > 0.0) {
-            result.tests.push_back({isLatency ? "single" : "multi", static_cast<int>(result.tests.size()),
-                                    std::string(plan.category) + " " + plan.kernelName, isLatency ? "ns" : "bytes/s", value, 0.0, true,
-                                    ", \"category\": " + insfe::json_str(plan.category) + ", \"kernel\": " + insfe::json_str(plan.kernelName) +
-                                    ", \"arrayBytes\": " + std::to_string(plan.arrayBytes) + ", \"workingSetBytes\": " +
-                                    std::to_string(static_cast<long long>(r.num("totalWorkingSetBytes", 0.0))) + ", \"threads\": " +
-                                    std::to_string(isLatency ? 1 : threads) + ", \"perThreadArrays\": " +
-                                    (plan.perThreadArrays ? "true" : "false")});
-            if (std::string(plan.category) == "STREAM") {
-                std::string k = plan.kernelName;
-                for (size_t i = 1; i < k.size(); ++i) k[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(k[i])));
-                stream.push_back({"stream" + k, value});
-            } else if (std::string(plan.category) == "CACHE") {
-                cachePeak = std::max(cachePeak, value);
-            } else {
-                latency.push_back({plan.arrayBytes, value});
-            }
-        }
+        result.add(plan, r);
         if (!r.flag("ok"))
             std::printf("%-7s %-7s %10lld B  failed: %s\n", plan.category, plan.kernelName, plan.arrayBytes,
                         r.str("error").c_str());
@@ -209,15 +183,7 @@ int run_memory(const char* resultPath) {
                         r.num("throughputBytesPerSec", 0.0) / 1e9);
     }
     if (resultPath) {
-        result.scores = stream;
-        if (cachePeak > 0.0) result.scores.push_back({"cachePeak", cachePeak});
-        if (!latency.empty()) {
-            std::sort(latency.begin(), latency.end());
-            result.scores.push_back({"latencySmallestNs", latency.front().second});
-            result.scores.push_back({"latencyLargestNs", latency.back().second});
-        }
-        result.settings = {{"threads", static_cast<double>(threads)}};
-        if (result.write(resultPath)) std::printf("Result file: %s\n", resultPath);
+        if (result.finish().write(resultPath)) std::printf("Result file: %s\n", resultPath);
         else std::fprintf(stderr, "cannot write %s\n", resultPath);
     }
     return 0;

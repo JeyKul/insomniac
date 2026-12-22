@@ -4,7 +4,9 @@
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -259,6 +261,68 @@ struct ResultFile {
         if (!out) return false;
         out << file_text();
         return static_cast<bool>(out);
+    }
+};
+
+// "2.74 G pixels/s", "59.8 MB/s": SI prefix for result lists and reports.
+inline std::string format_throughput(double v, const std::string& unit) {
+    static const char* prefixes[] = {"", "K", "M", "G", "T"};
+    int p = 0;
+    for (; v >= 1000.0 && p < 4; ++p) v /= 1000.0;
+    const bool bytes = unit == "bytes/s";
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), v >= 100 ? "%.0f %s%s%s" : v >= 10 ? "%.1f %s%s%s" : "%.2f %s%s%s", v, prefixes[p],
+                  bytes || !p ? "" : " ", bytes ? "B/s" : unit.c_str());
+    return buf;
+}
+
+// Memory result file of a full multi-core run (cache sweep, STREAM, latency):
+// feed every plan's result, then take the file.
+struct MemoryResultBuilder {
+    ResultFile result;
+    int threads;
+    std::vector<std::pair<std::string, double>> stream;
+    double cachePeak = 0.0;
+    std::vector<std::pair<long long, double>> latency;
+
+    MemoryResultBuilder(int threadCount, const char* frontendName) : threads(threadCount) {
+        result.kind = "memory";
+        result.frontend = frontendName;
+        result.mode = "multi";
+        result.scoreVersion = "MEM-TB-6.3";
+    }
+    void add(const MemoryPlan& plan, const Json& r) {
+        const std::string category = plan.category;
+        const bool isLatency = category == "LATENCY";
+        const double value = isLatency ? r.num("latencyNs", 0.0) : r.num("throughputBytesPerSec", 0.0);
+        if (!r.flag("ok") || value <= 0.0) return;
+        result.tests.push_back({isLatency ? "single" : "multi", static_cast<int>(result.tests.size()),
+                                category + " " + plan.kernelName, isLatency ? "ns" : "bytes/s", value, 0.0, true,
+                                ", \"category\": " + json_str(plan.category) + ", \"kernel\": " + json_str(plan.kernelName) +
+                                ", \"arrayBytes\": " + std::to_string(plan.arrayBytes) + ", \"workingSetBytes\": " +
+                                std::to_string(static_cast<long long>(r.num("totalWorkingSetBytes", 0.0))) + ", \"threads\": " +
+                                std::to_string(isLatency ? 1 : threads) + ", \"perThreadArrays\": " +
+                                (plan.perThreadArrays ? "true" : "false")});
+        if (category == "STREAM") {
+            std::string k = plan.kernelName;
+            for (size_t i = 1; i < k.size(); ++i) k[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(k[i])));
+            stream.push_back({"stream" + k, value});
+        } else if (category == "CACHE") {
+            cachePeak = std::max(cachePeak, value);
+        } else {
+            latency.push_back({plan.arrayBytes, value});
+        }
+    }
+    const ResultFile& finish() {
+        result.scores = stream;
+        if (cachePeak > 0.0) result.scores.push_back({"cachePeak", cachePeak});
+        if (!latency.empty()) {
+            std::sort(latency.begin(), latency.end());
+            result.scores.push_back({"latencySmallestNs", latency.front().second});
+            result.scores.push_back({"latencyLargestNs", latency.back().second});
+        }
+        result.settings = {{"threads", static_cast<double>(threads)}};
+        return result;
     }
 };
 

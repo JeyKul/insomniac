@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -220,7 +221,9 @@ data class UiScoreBuilderEntry(
     val multiScore: String?,
     val multiThroughput: String?,
     val onRunSingle: () -> Unit,
-    val onRunMulti: () -> Unit
+    val onRunMulti: () -> Unit,
+    val singleRunning: Boolean = false,
+    val multiRunning: Boolean = false
 )
 
 data class UiScoreBuilder(
@@ -232,7 +235,14 @@ data class UiScoreBuilder(
     val entries: List<UiScoreBuilderEntry>,
     val completedCount: Int,
     val totalCount: Int,
-    val busy: Boolean
+    val busy: Boolean,
+    // The queue that is running: what it does now, how far along, and how to stop it.
+    val status: String? = null,
+    val statusProgress: Float = 0f,
+    val onCancel: () -> Unit = {},
+    val onRunAllSingle: () -> Unit = {},
+    val onRunAllMulti: () -> Unit = {},
+    val onRunAll: () -> Unit = {}
 )
 
 @Composable
@@ -518,7 +528,7 @@ private fun ScoreBuilderView(data: UiScoreBuilder) {
         Card(shape = RoundedCornerShape(20.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Build an optimized result", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text("Run each workload individually, in any order. Re-running a workload keeps its best valid throughput.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Run workloads one by one or a whole column at once. Re-running a workload keeps its best valid throughput.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text("${data.completedCount} / ${data.totalCount} workload-mode results collected", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 LinearProgressIndicator(
                     progress = { if (data.totalCount == 0) 0f else data.completedCount.toFloat() / data.totalCount },
@@ -529,22 +539,44 @@ private fun ScoreBuilderView(data: UiScoreBuilder) {
         Card(shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 ChoiceControl(UiElement.Choice("Single-core CPU", data.cpuOptions, data.selectedCpu, data.onCpuSelected))
-                SliderControl(UiElement.SliderSetting("Delay between runs", data.delaySeconds, 0, 600, " s", data.onDelayChanged))
+                SliderControl(UiElement.SliderSetting("Rest between runs", data.delaySeconds, 0, 600, " s", data.onDelayChanged))
+                if (data.status != null) {
+                    // Same height as the button below, so nothing moves when a run starts or ends.
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Text(data.status, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            LinearProgressIndicator(progress = { data.statusProgress }, modifier = Modifier.fillMaxWidth().height(5.dp))
+                        }
+                        OutlinedButton(onClick = data.onCancel, shape = RoundedCornerShape(12.dp)) { Text("Stop", fontSize = 12.sp) }
+                    }
+                } else {
+                    Button(onClick = data.onRunAll, enabled = !data.busy, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(12.dp)) {
+                        Text("Run all ${data.totalCount}: single core, then multi core")
+                    }
+                }
             }
         }
-        Text("SINGLE CORE", color = MaterialTheme.colorScheme.secondary, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+        ScoreBuilderHeader("SINGLE CORE", MaterialTheme.colorScheme.secondary, "Run all single", data.busy, data.onRunAllSingle)
         data.entries.forEach { entry ->
-            ScoreBuilderRow(entry.name, entry.singleScore, entry.singleThroughput, "Run single", data.busy, entry.onRunSingle)
+            ScoreBuilderRow(entry.name, entry.singleScore, entry.singleThroughput, "Run single", data.busy, entry.singleRunning, entry.onRunSingle)
         }
-        Text("MULTI CORE", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+        ScoreBuilderHeader("MULTI CORE", MaterialTheme.colorScheme.primary, "Run all multi", data.busy, data.onRunAllMulti)
         data.entries.forEach { entry ->
-            ScoreBuilderRow(entry.name, entry.multiScore, entry.multiThroughput, "Run multi", data.busy, entry.onRunMulti)
+            ScoreBuilderRow(entry.name, entry.multiScore, entry.multiThroughput, "Run multi", data.busy, entry.multiRunning, entry.onRunMulti)
         }
     }
 }
 
 @Composable
-private fun ScoreBuilderRow(name: String, score: String?, throughput: String?, action: String, busy: Boolean, onRun: () -> Unit) {
+private fun ScoreBuilderHeader(title: String, color: Color, action: String, busy: Boolean, onRun: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), color = color, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+        OutlinedButton(onClick = onRun, enabled = !busy, shape = RoundedCornerShape(12.dp)) { Text(action, fontSize = 12.sp) }
+    }
+}
+
+@Composable
+private fun ScoreBuilderRow(name: String, score: String?, throughput: String?, action: String, busy: Boolean, running: Boolean, onRun: () -> Unit) {
     Card(shape = RoundedCornerShape(16.dp)) {
         Row(Modifier.fillMaxWidth().padding(13.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -560,7 +592,7 @@ private fun ScoreBuilderRow(name: String, score: String?, throughput: String?, a
                 )
             }
             Button(onClick = onRun, enabled = !busy, shape = RoundedCornerShape(12.dp), contentPadding = ButtonDefaults.ContentPadding) {
-                Text(action, fontSize = 12.sp)
+                Text(if (running) "Running…" else action, fontSize = 12.sp)
             }
         }
     }

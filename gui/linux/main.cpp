@@ -33,6 +33,7 @@
 
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
+#include "insomniac_result.hpp"
 #ifdef INS_HAVE_GPU
 #include "insomniac_gpu_frontend.hpp"
 #endif
@@ -57,6 +58,10 @@ std::string logs_dir() {
     make_dirs(dir);
     return dir;
 }
+
+// Result file of the last complete run, written by the worker and copied
+// next to the report by "Save results".
+std::string pending_result_path() { return logs_dir() + "/last-result.insomniac.json"; }
 
 std::string timestamp_for_file() {
     const std::time_t now = std::time(nullptr);
@@ -120,6 +125,10 @@ void emit(const std::string& line) {
     write_all(STDOUT_FILENO, line + "\n");
 }
 
+void write_result(const insfe::ResultFile& result) {
+    if (result.write(pending_result_path())) emit("RESULT\t" + result.kind + (result.mode == "standard" ? "" : "-" + result.mode));
+}
+
 void set_step(const std::string& step) {
     g_step = step;
     std::snprintf(g_crashStep, sizeof(g_crashStep), "%s", step.c_str());
@@ -163,6 +172,7 @@ std::vector<std::string> system_info_lines() {
 }
 
 struct WorkerSink : insfe::CpuRunSink {
+    insfe::ResultFile result;
     void status(const std::string& text) override {
         set_step(text);
         log_line("step: " + text);
@@ -173,7 +183,8 @@ struct WorkerSink : insfe::CpuRunSink {
         const std::string name = ins_workload_name(w);
         log_line(std::string("result: ") + phase + " | " + name + " | " + fmt("%.6g", t) + " " +
                  ins_workload_unit(w) + " | score " + fmt("%.1f", s) + (ok ? "" : " | " + note));
-        emit(std::string("ROW\t") + phase + "\t" + name + "\t" + fmt("%.4g ", t) + ins_workload_unit(w) + "\t" +
+        result.add_cpu_row(phase, w, t, s, ok);
+        emit(std::string("ROW\t") + phase + "\t" + name + "\t" + insfe::format_throughput(t, ins_workload_unit(w)) + "\t" +
              (ok ? fmt("%.0f", s) : "-") + "\t" + note);
     }
     void score(const char* phase, double value) override {
@@ -222,6 +233,11 @@ int run_worker(int argc, char** argv) {
         WorkerSink sink;
         const insfe::CpuRunResult r = insfe::run_cpu_benchmark(o, sink);
         log_line(std::string("done: valid=") + (r.valid ? "yes" : "no"));
+        if (r.valid && o.single && o.multi) {  // result files need the complete run
+            sink.result.frontend = "gui";
+            sink.result.set_cpu_scores(r.singleScore, r.multiScore, o.cooldownMs);
+            write_result(sink.result);
+        }
         emit(std::string("DONE\t") + (r.valid ? "1" : "0"));
         return 0;
     }
@@ -235,6 +251,7 @@ int run_worker(int argc, char** argv) {
         const int latencyCpu = run != 0 ? -1 : (oneCpu ? cpu : insfe::pick_single_core_cpu());
         log_line("run: memory benchmark, plans " + std::to_string(plans.size()) + ", cpu " + std::to_string(cpu));
         bool valid = true;
+        insfe::MemoryResultBuilder result(threads, "gui");
         for (size_t i = 0; i < plans.size(); ++i) {
             const auto& p = plans[i];
             if (i && insfe::memory_rest_between(plans[i - 1], p)) insfe::sleep_ms(insfe::kMemoryRestMs);
@@ -247,6 +264,7 @@ int run_worker(int argc, char** argv) {
             emit("PROGRESS\t" + std::to_string(static_cast<int>(1000 * i / plans.size())));
             insfe::Json r = insfe::run_memory_plan(p, threads, cpu, latencyCpu);
             log_line("raw memory: " + r.text);
+            result.add(p, r);
             const bool ok = r.flag("ok");
             if (!ok) valid = false;
             const std::string value = latency ? fmt("%.2f ns", r.num("latencyNs", 0.0))
@@ -254,6 +272,7 @@ int run_worker(int argc, char** argv) {
             emit(std::string("ROW\tMemory\t") + label + "\t" + value + "\t-\t" +
                  (ok ? "" : "invalid: " + r.str("error")));
         }
+        if (valid && run == 0 && !oneCpu) write_result(result.finish());  // full multi-core run only
         emit(std::string("DONE\t") + (valid ? "1" : "0"));
         return 0;
     }
@@ -281,6 +300,7 @@ int run_worker(int argc, char** argv) {
             return 0;
         }
         struct GpuSink : insfe::GpuSuiteSink {
+            insfe::ResultFile result;
             void status(const std::string& text) override {
                 set_step(text);
                 log_line("step: " + text);
@@ -289,6 +309,8 @@ int run_worker(int argc, char** argv) {
             void progress(double f) override { emit("PROGRESS\t" + std::to_string(static_cast<int>(f * 1000.0))); }
             void row(int t, double tp, double s, bool ok, const std::string& note) override {
                 const std::string value = insfe::format_gpu_throughput(tp, ins_gpu_test_unit(t));
+                if (note.compare(0, 13, "not supported") != 0)
+                    result.tests.push_back({"gpu", t, ins_gpu_test_name(t), ins_gpu_test_unit(t), tp, s, ok});
                 log_line(std::string("result: GPU | ") + ins_gpu_test_name(t) + " | " + fmt("%.6g ", tp) +
                          ins_gpu_test_unit(t) + " | score " + fmt("%.1f", s) + (ok ? "" : " | " + note));
                 emit(std::string("ROW\tGPU\t") + ins_gpu_test_name(t) + "\t" + (ok ? value : "-") + "\t" +
@@ -303,6 +325,15 @@ int run_worker(int argc, char** argv) {
         } sink;
         const insfe::GpuSuiteResult r = insfe::run_gpu_suite(device, sink);
         log_line(std::string("done: valid=") + (r.valid ? "yes" : "no") + ", device " + r.device);
+        if (r.valid && r.score > 0) {
+            sink.result.kind = "gpu";
+            sink.result.frontend = "gui";
+            sink.result.scoreVersion = ins_gpu_score_version();
+            sink.result.api = ins_gpu_get_api() == INS_GPU_API_OPENGL ? "opengl" : ins_gpu_get_api() == INS_GPU_API_GL3 ? "opengl3" : "vulkan";
+            sink.result.gpuName = r.device;
+            sink.result.scores = {{"gpu", r.score}};
+            write_result(sink.result);
+        }
         emit(std::string("DONE\t") + (r.valid ? "1" : "0"));
         return 0;
     }
@@ -335,6 +366,8 @@ struct Gui {
     int progress = 0;
     std::string scoreSingle = "-", scoreMulti = "-", scoreGpu = "-";
     std::string logPath, crashMessage, notice;
+    std::string resultKind;  // set when the worker wrote a result file for the bot
+    std::string savedResult;  // its copy from "Save results"
 
     pid_t child = -1;
     bool gotDone = false;
@@ -414,6 +447,9 @@ void start_worker(const std::vector<std::string>& args) {
 
 void clear_results() {
     g.rows.clear();
+    g.resultKind.clear();
+    g.savedResult.clear();
+    unlink(pending_result_path().c_str());
     g.scoreSingle = g.scoreMulti = g.scoreGpu = "-";
     g.notice.clear();
 }
@@ -434,6 +470,7 @@ void on_worker_line(const std::string& line) {
     else if (p[0] == "SCORE" && p.size() > 2) {
         (p[1] == "Single-core" ? g.scoreSingle : p[1] == "GPU" ? g.scoreGpu : g.scoreMulti) = p[2];
     } else if (p[0] == "LOG" && p.size() > 1) g.logPath = p[1];
+    else if (p[0] == "RESULT" && p.size() > 1) g.resultKind = p[1];
     else if (p[0] == "DONE" && p.size() > 1) {
         g.gotDone = true;
         g.status = p[1] == "1" ? "Done" : "Done · some results were invalid (see list)";
@@ -500,23 +537,62 @@ void fill_cpu_lists() {
     }
 }
 
-void save_results() {
-    const std::string path = home_dir() + "/insomniac-results-" + timestamp_for_file() + ".txt";
-    std::ofstream f(path);
-    f << "Insomniac " << ins_engine_version() << " · Linux · score generation " << INS_SCORE_NAME << "\n"
-      << "Single-core: " << g.scoreSingle << "\nMulti-core: " << g.scoreMulti << "\nGPU: " << g.scoreGpu << "\n\n";
-    for (const Row& r : g.rows) f << r.phase << "\t" << r.test << "\t" << r.throughput << "\t" << r.score << "\t" << r.note << "\n";
-    g.notice = f ? "Saved to " + path : "Could not write " + path;
+std::string pad(std::string text, size_t width) {
+    size_t chars = 0;  // UTF-8 aware: "·" is one column
+    for (unsigned char c : text) chars += (c & 0xC0) != 0x80;
+    if (chars < width) text.append(width - chars, ' ');
+    return text;
 }
 
-void open_logs() {
-    const std::string dir = logs_dir();
+// A readable report, plus the result file for @ins0_mniacbot after a complete run.
+void save_results() {
+    const std::string stamp = timestamp_for_file();
+    const std::string path = home_dir() + "/insomniac-results-" + stamp + ".txt";
+    std::ofstream f(path);
+    f << "Insomniac " << ins_engine_version() << " · Linux · score generation " << INS_SCORE_NAME << "\n\n";
+    if (g.scoreSingle != "-") f << "Single-core  " << g.scoreSingle << "\n";
+    if (g.scoreMulti != "-") f << "Multi-core   " << g.scoreMulti << "\n";
+    if (g.scoreGpu != "-") f << "GPU          " << g.scoreGpu << "\n";
+    std::string phase;
+    for (const Row& r : g.rows) {
+        if (r.phase != phase) f << "\n" << (phase = r.phase) << "\n";
+        f << "  " << pad(r.test, 58) << pad(r.throughput, 22) << pad(r.score, 7) << r.note << "\n";
+    }
+    if (!f) {
+        g.notice = "Could not write " + path;
+        return;
+    }
+    g.notice = "Saved " + path;
+    if (!g.resultKind.empty()) {
+        const std::string result = home_dir() + "/insomniac-" + g.resultKind + "-" + stamp + ".insomniac.json";
+        std::ifstream in(pending_result_path(), std::ios::binary);
+        std::ofstream out(result, std::ios::binary);
+        if (in && (out << in.rdbuf())) {
+            g.savedResult = result;
+            g.notice += "\nResult file for @ins0_mniacbot: " + result;
+        }
+    }
+}
+
+void xdg_open(const std::string& what) {
     if (fork() == 0) {
         setsid();
-        execlp("xdg-open", "xdg-open", dir.c_str(), static_cast<char*>(nullptr));
+        execlp("xdg-open", "xdg-open", what.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
 }
+
+// Telegram cannot take a file from a link: save it, open the bot chat and
+// the folder, and the file goes in by drag and drop.
+void send_to_telegram() {
+    if (g.savedResult.empty()) save_results();
+    if (g.savedResult.empty()) return;
+    xdg_open("tg://resolve?domain=ins0_mniacbot");
+    xdg_open(home_dir());
+    g.notice = "Drop " + g.savedResult + " into the @ins0_mniacbot chat.";
+}
+
+void open_logs() { xdg_open(logs_dir()); }
 
 bool combo(const char* id, int* current, const std::vector<std::string>& items, float width) {
     ImGui::SetNextItemWidth(width);
@@ -618,6 +694,12 @@ void draw_ui(float scale) {
     ImGui::SameLine();
     ImGui::BeginDisabled(busy || g.rows.empty());
     if (ImGui::Button("Save results")) save_results();
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::BeginDisabled(busy || g.resultKind.empty());
+    if (ImGui::Button("Send to Telegram")) send_to_telegram();
+    if (g.resultKind.empty() && !busy && !g.rows.empty())
+        ImGui::SetItemTooltip("Only complete runs: Single + Multi Core, the full memory run on all CPUs, or the GPU suite.");
     ImGui::EndDisabled();
     ImGui::SameLine();
     if (ImGui::Button("Open log folder")) open_logs();

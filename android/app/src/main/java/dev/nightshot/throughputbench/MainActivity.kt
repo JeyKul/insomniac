@@ -21,6 +21,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -2046,8 +2047,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showScoreBuilder(message: String? = null) {
-        if (running) return
-        cpus = try { detectCpus() } catch (_: Exception) { emptyList() }
+        if (running && !scoreBuilderBusy) return
+        if (message != null) scoreBuilderMessage = message
+        if (!scoreBuilderBusy || cpus.isEmpty()) cpus = try { detectCpus() } catch (_: Exception) { emptyList() }
         val possibleCpus = cpus.filter { it.possible }
         val lockedSingleCpu = scoreBuilderBest.values.firstOrNull { it.mode == "SINGLE" }?.cpuId
         val target = lockedSingleCpu
@@ -2076,12 +2078,16 @@ class MainActivity : ComponentActivity() {
                 singleThroughput = single?.let { formatRawThroughput(it) },
                 multiScore = multi?.let { scoreLabel(it).removeSuffix(" pts") },
                 multiThroughput = multi?.let { formatRawThroughput(it) },
-                onRunSingle = { startScoreBuilderWorkload("SINGLE", workload.id) },
-                onRunMulti = { startScoreBuilderWorkload("MULTI", workload.id) }
+                onRunSingle = { startScoreBuilderSequence(listOf("SINGLE" to workload.id)) },
+                onRunMulti = { startScoreBuilderSequence(listOf("MULTI" to workload.id)) },
+                singleRunning = scoreBuilderCurrent == ("SINGLE" to workload.id),
+                multiRunning = scoreBuilderCurrent == ("MULTI" to workload.id)
             )
         }
         baseLayout("Score Builder")
-        if (!message.isNullOrBlank()) addText(message, 13f, success = true)
+        // As a toast: a line above the list would push it down when a run ends.
+        scoreBuilderMessage?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+        scoreBuilderMessage = null
         screenElements += UiElement.ScoreBuilder(
             UiScoreBuilder(
                 cpuOptions = options,
@@ -2101,13 +2107,23 @@ class MainActivity : ComponentActivity() {
                 entries = entries,
                 completedCount = scoreBuilderBest.size,
                 totalCount = cpuWorkloads.size * 2,
-                busy = scoreBuilderBusy
+                busy = scoreBuilderBusy,
+                status = scoreBuilderStatus,
+                statusProgress = scoreBuilderFraction,
+                onCancel = { cancelRequested = true; postScoreBuilderStatus("Stopping after this run…", scoreBuilderFraction) },
+                onRunAllSingle = { startScoreBuilderSequence(cpuWorkloads.map { "SINGLE" to it.id }) },
+                onRunAllMulti = { startScoreBuilderSequence(cpuWorkloads.map { "MULTI" to it.id }) },
+                onRunAll = { startScoreBuilderSequence(cpuWorkloads.map { "SINGLE" to it.id } + cpuWorkloads.map { "MULTI" to it.id }) }
             )
         )
-        if (scoreBuilderBest.size == cpuWorkloads.size * 2) {
-            addAction("View optimized results", primary = true) { finishScoreBuilder() }
+        // The actions stay while a queue runs (no layout jump); they wait for it.
+        val idle = { action: () -> Unit ->
+            if (scoreBuilderBusy) Toast.makeText(this, "Stop the running queue first", Toast.LENGTH_SHORT).show() else action()
         }
-        addAction("Clear collected results") {
+        if (scoreBuilderBest.size == cpuWorkloads.size * 2) {
+            addAction("View optimized results", primary = true) { idle { finishScoreBuilder() } }
+        }
+        addAction("Clear collected results") { idle {
             addConfirmationDialog(
                 "Clear Score Builder data?",
                 "All individually collected best results will be removed. Saved benchmark history will remain untouched.",
@@ -2122,80 +2138,121 @@ class MainActivity : ComponentActivity() {
                     .apply()
                 scoreBuilderStartWallMs = 0L
                 scoreBuilderStartElapsedMs = 0L
+                scoreBuilderMessage = null
                 showScoreBuilder()
             }
-        }
-        addAction("Back to developer settings") { showDeveloperSettings() }
+        } }
+        addAction("Back to developer settings") { idle { scoreBuilderMessage = null; showDeveloperSettings() } }
     }
 
-    private fun startScoreBuilderWorkload(mode: String, workloadId: Int) {
-        if (running || scoreBuilderBusy) return
-        val workload = cpuWorkloads.firstOrNull { it.id == workloadId } ?: return
+    private var scoreBuilderStatus by mutableStateOf<String?>(null)
+    private var scoreBuilderFraction by mutableFloatStateOf(0f)
+    private var scoreBuilderCurrent: Pair<String, Int>? = null
+    private var scoreBuilderMessage: String? = null
+
+    // Progress stays on the Score Builder screen (rebuilt in place, so the scroll position is kept).
+    private fun postScoreBuilderStatus(text: String, fraction: Float) = runOnUiThread {
+        scoreBuilderStatus = text
+        scoreBuilderFraction = fraction.coerceIn(0f, 1f)
+        if (scoreBuilderBusy) showScoreBuilder()
+    }
+
+    /** Runs the queued workloads in order with the rest period between them. */
+    private fun startScoreBuilderSequence(items: List<Pair<String, Int>>) {
+        if (running || scoreBuilderBusy || items.isEmpty()) return
         cpus = try { detectCpus() } catch (_: Exception) { emptyList() }
-        val runnable = cpus.filter { it.runnable }
-        val singleCpu = if (mode == "SINGLE") scoreBuilderCpuId else null
-        if (mode == "SINGLE" && (singleCpu == null || cpus.none { it.id == singleCpu && it.possible })) {
+        val singleCpu = scoreBuilderCpuId
+        if (items.any { it.first == "SINGLE" } && (singleCpu == null || cpus.none { it.id == singleCpu && it.possible })) {
             Toast.makeText(this, "Choose a possible CPU for the single-core test", Toast.LENGTH_LONG).show()
-            showScoreBuilder()
             return
         }
-        if (mode == "MULTI" && runnable.isEmpty()) {
+        if (items.any { it.first == "MULTI" } && cpus.none { it.runnable }) {
             Toast.makeText(this, "No CPUs are currently available to this app", Toast.LENGTH_LONG).show()
             return
         }
-
+        val wasComplete = scoreBuilderBest.size == cpuWorkloads.size * 2
         running = true
         scoreBuilderBusy = true
         cancelRequested = false
-        buildProgress("Score Builder · ${workload.name.substringBefore(" · ")}", cancellable = false)
+        scoreBuilderMessage = null
         if (scoreBuilderStartWallMs == 0L) {
             scoreBuilderStartWallMs = System.currentTimeMillis()
             scoreBuilderStartElapsedMs = SystemClock.elapsedRealtime()
         }
+        postScoreBuilderStatus("Starting…", 0f)
         executor.execute {
-            var failure: String? = null
-            try {
+            var saved = 0
+            var lastFailure: String? = null
+            for ((index, item) in items.withIndex()) {
+                val (mode, workloadId) = item
+                val workload = cpuWorkloads.firstOrNull { it.id == workloadId } ?: continue
+                val name = workload.name.substringBefore(" · ")
+                val modeLabel = if (mode == "MULTI") "multi core" else "single core"
+                val position = if (items.size > 1) " (${index + 1}/${items.size})" else ""
                 if (scoreBuilderLastCompletedAtMs > 0L && scoreBuilderDelaySeconds > 0) {
-                    val elapsed = System.currentTimeMillis() - scoreBuilderLastCompletedAtMs
-                    val remaining = scoreBuilderDelaySeconds * 1000L - elapsed
-                    if (remaining > 0L && !coolDownMillis(remaining, "Score Builder rest period", 0, 1)) {
-                        throw IllegalStateException("Run cancelled")
+                    val deadline = scoreBuilderLastCompletedAtMs + scoreBuilderDelaySeconds * 1000L
+                    while (!cancelRequested) {
+                        val remaining = deadline - System.currentTimeMillis()
+                        if (remaining <= 0L) break
+                        postScoreBuilderStatus("Resting ${(remaining + 999L) / 1000L} s · next: $name, $modeLabel$position", index.toFloat() / items.size)
+                        Thread.sleep(minOf(remaining, 1000L))
                     }
                 }
-                postProgress("Running ${workload.name.substringBefore(" · ")}", if (mode == "MULTI") "Multi-core measurement" else "Pinned to CPU $singleCpu", 0, 1)
-                val data = JSONObject(
-                    BenchmarkNative.runWorkload(
-                        workloadId,
-                        if (mode == "MULTI") runnable.size.coerceAtLeast(1) else 1,
-                        2000,
-                        2000,
-                        singleCpu ?: -1
-                    )
-                )
-                if (cancelRequested) throw IllegalStateException("Run cancelled")
-                val expected = if (mode == "SINGLE") listOf(singleCpu!!) else {
-                    val array = data.optJSONArray("targetCpus")
-                    if (array == null) runnable.map { it.id }.sorted()
-                    else (0 until array.length()).mapNotNull { array.optInt(it, -1).takeIf { cpu -> cpu >= 0 } }
+                if (cancelRequested) break
+                scoreBuilderCurrent = item
+                postScoreBuilderStatus("Running $name · $modeLabel$position", (index + 0.5f) / items.size)
+                try {
+                    runScoreBuilderWorkload(mode, workload, if (mode == "SINGLE") singleCpu else null)
+                    saved++
+                } catch (e: Exception) {
+                    lastFailure = "$name ($modeLabel): ${e.message ?: e.javaClass.simpleName}"
                 }
-                val result = parseCpuResult(data, workload, mode, singleCpu, expected)
-                if (!result.valid) throw IllegalStateException(data.optString("error", "Affinity validation failed"))
-                val key = mode to workloadId
-                val old = scoreBuilderBest[key]
-                if (old == null || result.throughput > old.throughput) scoreBuilderBest[key] = result
                 scoreBuilderLastCompletedAtMs = System.currentTimeMillis()
                 scoreBuilderPreferences().edit().putLong("last_completed_at_wall_ms", scoreBuilderLastCompletedAtMs).apply()
-                persistScoreBuilderBest()
-            } catch (e: Exception) {
-                failure = e.message ?: e.javaClass.simpleName
             }
+            val stopped = cancelRequested
             runOnUiThread {
                 running = false
                 scoreBuilderBusy = false
-                if (scoreBuilderBest.size == cpuWorkloads.size * 2) finishScoreBuilder()
-                else showScoreBuilder(if (failure == null) "Measurement saved. You can run it again to improve the best result." else "Measurement failed: $failure. You can retry this workload.")
+                scoreBuilderCurrent = null
+                scoreBuilderStatus = null
+                val runs = if (saved == 1) "1 run" else "$saved runs"
+                val message = when {
+                    lastFailure != null -> "$runs saved. Failed: $lastFailure. You can retry it."
+                    stopped -> "Stopped. $runs saved."
+                    items.size == 1 -> "Measurement saved. You can run it again to improve the best result."
+                    else -> "$runs saved. Re-run any workload to improve its best result."
+                }
+                // First time all 20 are in: straight to the optimized result.
+                if (!wasComplete && scoreBuilderBest.size == cpuWorkloads.size * 2) finishScoreBuilder()
+                else showScoreBuilder(message)
             }
         }
+    }
+
+    /** One measurement on the worker thread; keeps the best result per workload and mode. */
+    private fun runScoreBuilderWorkload(mode: String, workload: CpuWorkload, singleCpu: Int?) {
+        val runnable = cpus.filter { it.runnable }
+        val data = JSONObject(
+            BenchmarkNative.runWorkload(
+                workload.id,
+                if (mode == "MULTI") runnable.size.coerceAtLeast(1) else 1,
+                2000,
+                2000,
+                singleCpu ?: -1
+            )
+        )
+        val expected = if (mode == "SINGLE") listOf(singleCpu!!) else {
+            val array = data.optJSONArray("targetCpus")
+            if (array == null) runnable.map { it.id }.sorted()
+            else (0 until array.length()).mapNotNull { array.optInt(it, -1).takeIf { cpu -> cpu >= 0 } }
+        }
+        val result = parseCpuResult(data, workload, mode, singleCpu, expected)
+        if (!result.valid) throw IllegalStateException(data.optString("error", "Affinity validation failed"))
+        val key = mode to workload.id
+        val old = scoreBuilderBest[key]
+        if (old == null || result.throughput > old.throughput) scoreBuilderBest[key] = result
+        persistScoreBuilderBest()
     }
 
     private fun finishScoreBuilder() {
