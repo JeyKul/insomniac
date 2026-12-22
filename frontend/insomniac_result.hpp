@@ -238,7 +238,7 @@ struct ResultFile {
           << "      \"id\": " << json_str(sys.id) << ",\n"
           << "      \"manufacturer\": " << json_str(sys.manufacturer) << ",\n"
           << "      \"model\": " << json_str(sys.model) << ",\n"
-          << "      \"soc\": \"\",\n"
+          << "      \"soc\": " << json_str(details.soc) << ",\n"
           << "      \"cpu\": " << json_str(sys.cpu) << ",\n"
           << "      \"cores\": " << sys.cores << ",\n"
           << "      \"os\": " << json_str(sys.os) << ",\n"

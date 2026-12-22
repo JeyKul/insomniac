@@ -47,6 +47,7 @@ struct CpuCluster {
 
 struct SystemDetails {
     std::string cpuName, architecture, vendor, identifier;
+    std::string soc;             // "Samsung Exynos EXYNOS2200 rev 12" (Linux soc0), "" on PCs
     std::string board, firmware, kernel;
     int packages = 0, cores = 0, threads = 0;
     long long ramBytes = 0;
@@ -317,6 +318,13 @@ inline SystemDetails collect_system_details() {
     if (s.board.empty()) s.board = read_file("/sys/firmware/devicetree/base/model");
     if (s.board.empty()) s.board = hardware;
     s.firmware = trim(read_file("/sys/class/dmi/id/bios_vendor") + " " + read_file("/sys/class/dmi/id/bios_version"));
+    {
+        const std::string family = read_file("/sys/devices/soc0/family"), id = read_file("/sys/devices/soc0/soc_id"),
+                          rev = read_file("/sys/devices/soc0/revision");
+        s.soc = trim(family + " " + (id.find_first_not_of("0123456789") == std::string::npos && !family.empty() ? "" : id) +
+                     (rev.empty() ? "" : " rev " + rev));
+        if (s.soc == "rev " + rev) s.soc.clear();
+    }
 
     // Topology: physical cores, packages.
     // A physical core = one SMT sibling list (core_id restarts per cluster on ARM).
@@ -438,6 +446,7 @@ inline std::string system_json(const SystemDetails& s, const std::string& pad) {
       << pad << "  \"architecture\": " << esc(s.architecture) << ",\n"
       << pad << "  \"vendor\": " << esc(s.vendor) << ",\n"
       << pad << "  \"identifier\": " << esc(s.identifier) << ",\n"
+      << pad << "  \"soc\": " << esc(s.soc) << ",\n"
       << pad << "  \"packages\": " << s.packages << ", \"cores\": " << s.cores << ", \"threads\": " << s.threads << ",\n"
       << pad << "  \"clusters\": [\n";
     for (size_t i = 0; i < s.clusters.size(); ++i) {
