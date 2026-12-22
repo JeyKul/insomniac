@@ -29,6 +29,7 @@
 
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
+#include "insomniac_result.hpp"
 #ifdef INS_HAVE_GPU
 #include "insomniac_gpu_frontend.hpp"
 #endif
@@ -132,6 +133,23 @@ void emit(const std::string& line) {
     write_handle(g_out, line + "\n");
 }
 
+// Result file of the last complete run, written by the worker and saved next
+// to the report by "Save results".
+std::wstring pending_result_path() { return app_data_dir() + L"\\last-result.insomniac.json"; }
+
+bool write_text_file(const std::wstring& path, const std::string& text) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    write_handle(f, text);
+    CloseHandle(f);
+    return true;
+}
+
+void write_result(const insfe::ResultFile& result) {
+    if (write_text_file(pending_result_path(), result.file_text()))
+        emit("RESULT\t" + result.kind + (result.mode == "standard" ? "" : "-" + result.mode));
+}
+
 LONG WINAPI worker_crash_filter(EXCEPTION_POINTERS* info) {
     char buf[256];
     const EXCEPTION_RECORD* rec = info ? info->ExceptionRecord : nullptr;
@@ -223,6 +241,7 @@ std::vector<std::string> system_info_lines() {
 }
 
 struct WorkerSink : insfe::CpuRunSink {
+    insfe::ResultFile result;
     void status(const std::string& text) override {
         g_step = text;
         log_line("step: " + text);
@@ -233,7 +252,8 @@ struct WorkerSink : insfe::CpuRunSink {
         const std::string name = ins_workload_name(w);
         log_line(std::string("result: ") + phase + " | " + name + " | " + fmt("%.6g", t) + " " +
                  ins_workload_unit(w) + " | score " + fmt("%.1f", s) + (ok ? "" : " | " + note));
-        emit(std::string("ROW\t") + phase + "\t" + name + "\t" + fmt("%.4g ", t) + ins_workload_unit(w) + "\t" +
+        result.add_cpu_row(phase, w, t, s, ok);
+        emit(std::string("ROW\t") + phase + "\t" + name + "\t" + insfe::format_throughput(t, ins_workload_unit(w)) + "\t" +
              (ok ? fmt("%.0f", s) : "-") + "\t" + note);
     }
     void score(const char* phase, double value) override {
@@ -285,6 +305,11 @@ int run_worker(int argc, wchar_t** argv) {
         WorkerSink sink;
         const insfe::CpuRunResult r = insfe::run_cpu_benchmark(o, sink);
         log_line(std::string("done: valid=") + (r.valid ? "yes" : "no"));
+        if (r.valid && o.single && o.multi) {  // result files need the complete run
+            sink.result.frontend = "gui";
+            sink.result.set_cpu_scores(r.singleScore, r.multiScore, o.cooldownMs);
+            write_result(sink.result);
+        }
         emit(std::string("DONE\t") + (r.valid ? "1" : "0"));
         return 0;
     }
@@ -298,6 +323,7 @@ int run_worker(int argc, wchar_t** argv) {
         const int latencyCpu = run != 0 ? -1 : (oneCpu ? cpu : insfe::pick_single_core_cpu());
         log_line("run: memory benchmark, plans " + std::to_string(plans.size()) + ", cpu " + std::to_string(cpu));
         bool valid = true;
+        insfe::MemoryResultBuilder result(threads, "gui");
         for (size_t i = 0; i < plans.size(); ++i) {
             const auto& p = plans[i];
             if (i && insfe::memory_rest_between(plans[i - 1], p)) insfe::sleep_ms(insfe::kMemoryRestMs);
@@ -310,6 +336,7 @@ int run_worker(int argc, wchar_t** argv) {
             emit("PROGRESS\t" + std::to_string(static_cast<int>(1000 * i / plans.size())));
             insfe::Json r = insfe::run_memory_plan(p, threads, cpu, latencyCpu);
             log_line("raw memory: " + r.text);
+            result.add(p, r);
             const bool ok = r.flag("ok");
             if (!ok) valid = false;
             const std::string value = latency ? fmt("%.2f ns", r.num("latencyNs", 0.0))
@@ -317,6 +344,7 @@ int run_worker(int argc, wchar_t** argv) {
             emit(std::string("ROW\tMemory\t") + label + "\t" + value + "\t-\t" +
                  (ok ? "" : "invalid: " + r.str("error")));
         }
+        if (valid && run == 0 && !oneCpu) write_result(result.finish());  // full multi-core run only
         emit(std::string("DONE\t") + (valid ? "1" : "0"));
         return 0;
     }
@@ -344,6 +372,7 @@ int run_worker(int argc, wchar_t** argv) {
             return 0;
         }
         struct GpuSink : insfe::GpuSuiteSink {
+            insfe::ResultFile result;
             void status(const std::string& text) override {
                 g_step = text;
                 log_line("step: " + text);
@@ -352,6 +381,8 @@ int run_worker(int argc, wchar_t** argv) {
             void progress(double f) override { emit("PROGRESS\t" + std::to_string(static_cast<int>(f * 1000.0))); }
             void row(int t, double tp, double s, bool ok, const std::string& note) override {
                 const std::string value = insfe::format_gpu_throughput(tp, ins_gpu_test_unit(t));
+                if (note.compare(0, 13, "not supported") != 0)
+                    result.tests.push_back({"gpu", t, ins_gpu_test_name(t), ins_gpu_test_unit(t), tp, s, ok});
                 log_line(std::string("result: GPU | ") + ins_gpu_test_name(t) + " | " + fmt("%.6g ", tp) +
                          ins_gpu_test_unit(t) + " | score " + fmt("%.1f", s) + (ok ? "" : " | " + note));
                 emit(std::string("ROW\tGPU\t") + ins_gpu_test_name(t) + "\t" + (ok ? value : "-") + "\t" +
@@ -366,6 +397,15 @@ int run_worker(int argc, wchar_t** argv) {
         } sink;
         const insfe::GpuSuiteResult r = insfe::run_gpu_suite(device, sink);
         log_line(std::string("done: valid=") + (r.valid ? "yes" : "no") + ", device " + r.device);
+        if (r.valid && r.score > 0) {
+            sink.result.kind = "gpu";
+            sink.result.frontend = "gui";
+            sink.result.scoreVersion = ins_gpu_score_version();
+            sink.result.api = ins_gpu_get_api() == INS_GPU_API_OPENGL ? "opengl" : ins_gpu_get_api() == INS_GPU_API_GL3 ? "opengl3" : "vulkan";
+            sink.result.gpuName = r.device;
+            sink.result.scores = {{"gpu", r.score}};
+            write_result(sink.result);
+        }
         emit(std::string("DONE\t") + (r.valid ? "1" : "0"));
         return 0;
     }
@@ -384,7 +424,7 @@ int run_worker(int argc, wchar_t** argv) {
 enum : int {
     IDC_CPU_MODE = 100, IDC_CPU_PICK, IDC_COOLDOWN, IDC_COOLDOWN_LABEL,
     IDC_MEM_RUN, IDC_MEM_SCOPE, IDC_MEM_CPU,
-    IDC_RUN_CPU, IDC_RUN_MEM, IDC_CANCEL, IDC_SAVE, IDC_LOGS,
+    IDC_RUN_CPU, IDC_RUN_MEM, IDC_CANCEL, IDC_SAVE, IDC_LOGS, IDC_TELEGRAM,
     IDC_PROGRESS, IDC_STATUS, IDC_SCORE_SINGLE, IDC_SCORE_MULTI, IDC_LIST,
     IDC_GPU_DEVICE, IDC_RUN_GPU, IDC_WATCH_GPU, IDC_SCORE_GPU,
 };
@@ -397,6 +437,8 @@ HWND g_wnd, g_list, g_progress, g_status, g_scoreSingle, g_scoreMulti, g_scoreGp
 HFONT g_font, g_bigFont;
 int g_dpi = 96;
 HANDLE g_child = nullptr;
+std::string g_resultKind;     // set when the worker wrote a result file for the bot
+std::wstring g_savedResult;   // its copy from "Save results"
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_cancelRequested{false};
 std::string g_logPath;
@@ -427,6 +469,7 @@ void set_running(bool running) {
     for (int id : {IDC_GPU_DEVICE, IDC_RUN_GPU, IDC_WATCH_GPU})
         EnableWindow(GetDlgItem(g_wnd, id), !running && !g_gpuIds.empty());
     EnableWindow(GetDlgItem(g_wnd, IDC_CANCEL), running);
+    EnableWindow(GetDlgItem(g_wnd, IDC_TELEGRAM), !running && !g_resultKind.empty());
 }
 
 void list_add(const std::wstring& a, const std::wstring& b, const std::wstring& c, const std::wstring& d,
@@ -522,6 +565,7 @@ void on_worker_line(const std::string& line) {
         const std::wstring text = p[1] + L": " + p[2];
         SetWindowTextW(p[1] == L"Single-core" ? g_scoreSingle : p[1] == L"GPU" ? g_scoreGpu : g_scoreMulti, text.c_str());
     } else if (p[0] == L"LOG" && p.size() > 1) g_logPath = narrow(p[1]);
+    else if (p[0] == L"RESULT" && p.size() > 1) g_resultKind = narrow(p[1]);
     else if (p[0] == L"DONE" && p.size() > 1) {
         g_gotDone = true;
         SetWindowTextW(g_status, p[1] == L"1" ? L"Done" : L"Done · some results were invalid (see list)");
@@ -587,24 +631,28 @@ void update_cooldown_label() {
     SetWindowTextW(g_cooldownLabel, text.c_str());
 }
 
-void save_results() {
+std::wstring pad(std::wstring text, size_t width) {
+    if (text.size() < width) text.append(width - text.size(), L' ');
+    return text;
+}
+
+// A readable report; after a complete run also the result file for
+// @ins0_mniacbot next to it (same name, .insomniac.json). Returns true when saved.
+bool save_results() {
     std::wstring text = L"Insomniac " + widen(ins_engine_version()) + L" · Windows · score generation " +
-                        widen(INS_SCORE_NAME) + L"\r\n";
+                        widen(INS_SCORE_NAME) + L"\r\n\r\n";
     wchar_t buf[256];
-    GetWindowTextW(g_scoreSingle, buf, 256);
-    text += std::wstring(buf) + L"\r\n";
-    GetWindowTextW(g_scoreMulti, buf, 256);
-    text += std::wstring(buf) + L"\r\n";
-    GetWindowTextW(g_scoreGpu, buf, 256);
-    text += std::wstring(buf) + L"\r\n\r\n";
+    for (HWND h : {g_scoreSingle, g_scoreMulti, g_scoreGpu}) {
+        GetWindowTextW(h, buf, 256);
+        if (!std::wcsstr(buf, L"–")) text += std::wstring(buf) + L"\r\n";
+    }
+    std::wstring phase;
     const int rows = ListView_GetItemCount(g_list);
     for (int r = 0; r < rows; ++r) {
-        for (int c = 0; c < 5; ++c) {
-            wchar_t cell[512] = {};
-            ListView_GetItemText(g_list, r, c, cell, 512);
-            text += cell;
-            text += c < 4 ? L"\t" : L"\r\n";
-        }
+        wchar_t cell[5][512] = {};
+        for (int c = 0; c < 5; ++c) ListView_GetItemText(g_list, r, c, cell[c], 512);
+        if (phase != cell[0]) text += L"\r\n" + (phase = cell[0]) + L"\r\n";
+        text += L"  " + pad(cell[1], 58) + pad(cell[2], 22) + pad(cell[3], 7) + cell[4] + L"\r\n";
     }
     wchar_t file[MAX_PATH] = L"insomniac-results.txt";
     OPENFILENAMEW ofn{};
@@ -615,15 +663,31 @@ void save_results() {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"txt";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
-    if (!GetSaveFileNameW(&ofn)) return;
-    HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
+    if (!GetSaveFileNameW(&ofn)) return false;
+    if (!write_text_file(file, "\xEF\xBB\xBF" + narrow(text))) {
         MessageBoxW(g_wnd, L"Could not write the file.", L"Insomniac", MB_ICONERROR);
-        return;
+        return false;
     }
-    const std::string utf8 = "\xEF\xBB\xBF" + narrow(text);
-    write_handle(f, utf8);
-    CloseHandle(f);
+    if (!g_resultKind.empty()) {
+        std::wstring result = file;
+        const size_t dot = result.find_last_of(L'.');
+        if (dot != std::wstring::npos && result.find_last_of(L"\\/") < dot) result.resize(dot);
+        result += L".insomniac.json";
+        if (CopyFileW(pending_result_path().c_str(), result.c_str(), FALSE)) g_savedResult = result;
+    }
+    return true;
+}
+
+// Telegram cannot take a file from a link: save it, open the bot chat and
+// show the file in Explorer, and it goes in by drag and drop.
+void send_to_telegram() {
+    if (g_savedResult.empty() && !save_results()) return;
+    if (g_savedResult.empty()) return;
+    if (reinterpret_cast<INT_PTR>(ShellExecuteW(g_wnd, L"open", L"tg://resolve?domain=ins0_mniacbot", nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+        ShellExecuteW(g_wnd, L"open", L"https://t.me/ins0_mniacbot", nullptr, nullptr, SW_SHOWNORMAL);
+    const std::wstring args = L"/select,\"" + g_savedResult + L"\"";
+    ShellExecuteW(g_wnd, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    SetWindowTextW(g_status, L"Drop the .insomniac.json file into the @ins0_mniacbot chat");
 }
 
 void create_controls() {
@@ -670,7 +734,8 @@ void create_controls() {
     control(L"BUTTON", L"Cancel", WS_TABSTOP, 10, y, 90, 28, IDC_CANCEL);
     control(L"BUTTON", L"Save results…", WS_TABSTOP, 106, y, 110, 28, IDC_SAVE);
     control(L"BUTTON", L"Open log folder", WS_TABSTOP, 222, y, 120, 28, IDC_LOGS);
-    g_progress = control(PROGRESS_CLASSW, L"", 0, 352, y + 4, 218, 20, IDC_PROGRESS);
+    control(L"BUTTON", L"Send to Telegram", WS_TABSTOP | WS_DISABLED, 348, y, 120, 28, IDC_TELEGRAM);
+    g_progress = control(PROGRESS_CLASSW, L"", 0, 474, y + 4, 96, 20, IDC_PROGRESS);
     SendMessageW(g_progress, PBM_SETRANGE32, 0, 1000);
 
     y += 36;
@@ -719,6 +784,9 @@ void layout(int width, int height) {
 
 void clear_results() {
     ListView_DeleteAllItems(g_list);
+    g_resultKind.clear();
+    g_savedResult.clear();
+    DeleteFileW(pending_result_path().c_str());
     SetWindowTextW(g_scoreSingle, L"Single-core: –");
     SetWindowTextW(g_scoreMulti, L"Multi-core: –");
     SetWindowTextW(g_scoreGpu, L"GPU: –");
@@ -782,6 +850,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case IDC_SAVE:
             save_results();
+            return 0;
+        case IDC_TELEGRAM:
+            send_to_telegram();
             return 0;
         case IDC_LOGS:
             ShellExecuteW(hwnd, L"open", logs_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
