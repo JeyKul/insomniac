@@ -2,6 +2,7 @@
 // lives in the shared engine (core/); this file only marshals strings.
 #include <jni.h>
 #include "insomniac/insomniac.h"
+#include "insomniac_sysinfo.hpp"
 #ifdef __ANDROID__
 #include <android/native_window_jni.h>
 #include "insomniac/insomniac_gpu.h"
@@ -54,6 +55,18 @@ INS_JNI(jstring, resultProof)(JNIEnv* env, jobject, jstring seed) {
     jstring result = take(env, ins_result_proof(text));
     env->ReleaseStringUTFChars(seed, text);
     return result;
+}
+
+// The "system" object of result files; board and firmware come from Build (no DMI on phones).
+INS_JNI(jstring, systemDetails)(JNIEnv* env, jobject, jstring board, jstring firmware) {
+    insfe::SystemDetails s = insfe::collect_system_details();
+    const char* b = env->GetStringUTFChars(board, nullptr);
+    const char* f = env->GetStringUTFChars(firmware, nullptr);
+    if (b && *b) s.board = b;
+    if (f && *f) s.firmware = f;
+    env->ReleaseStringUTFChars(board, b);
+    env->ReleaseStringUTFChars(firmware, f);
+    return env->NewStringUTF(insfe::system_json(s, "    ").c_str());
 }
 
 INS_JNI(jstring, runLatencyPoint)(JNIEnv* env, jobject, jint targetCpu, jlong bytes) {

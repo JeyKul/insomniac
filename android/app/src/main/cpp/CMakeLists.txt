@@ -9,6 +9,8 @@ add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/../../../../../gpu ${CMAKE_CURRENT_BI
 
 add_library(throughputbench SHARED jni_bridge.cpp)
 target_compile_features(throughputbench PRIVATE cxx_std_17)
+# System details for result files, shared with the desktop front ends.
+target_include_directories(throughputbench PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../../../../frontend)
 target_link_libraries(throughputbench PRIVATE insomniac_core insomniac_gpu android)
 # 16 KB page-size compatibility (Android 15+ devices).
 target_link_options(throughputbench PRIVATE "-Wl,-z,max-page-size=16384")

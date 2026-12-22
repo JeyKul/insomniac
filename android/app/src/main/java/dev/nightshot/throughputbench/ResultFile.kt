@@ -68,7 +68,7 @@ object ResultFile {
 
     /** Writes the file into the app cache and returns it. Runs the engine proof: call off the UI thread. */
     fun write(context: Context, result: Result): File {
-        val payload = payloadText(result)
+        val payload = payloadText(result, deviceId(context))
         val bytes = payload.toByteArray(Charsets.UTF_8)
         val hash = MessageDigest.getInstance("SHA-256").digest(bytes)
         val seed = hash.joinToString("") { "%02x".format(it) }
@@ -208,7 +208,21 @@ object ResultFile {
         return if (color.all { it in 'A'..'Z' }) color else ""
     }
 
-    private fun payloadText(r: Result): String {
+    /**
+     * Anonymous device ID for the results site (keeps two people's identical
+     * phones apart): a hash of ANDROID_ID, which is already private to this
+     * app's signing key from Android 8 on. Changes with a factory reset.
+     */
+    private fun deviceId(context: Context): String {
+        val androidId = try {
+            android.provider.Settings.Secure.getString(context.contentResolver, android.provider.Settings.Secure.ANDROID_ID)
+        } catch (_: Exception) { null }
+        if (androidId.isNullOrBlank()) return ""
+        val hash = MessageDigest.getInstance("SHA-256").digest("insomniac-device/1|$androidId".toByteArray(Charsets.UTF_8))
+        return hash.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun payloadText(r: Result, deviceId: String): String {
         val created = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.ROOT).apply { timeZone = TimeZone.getTimeZone("UTC") }
             .format(Date())
         val soc = if (Build.VERSION.SDK_INT >= 31) listOf(Build.SOC_MANUFACTURER, Build.SOC_MODEL)
@@ -228,6 +242,7 @@ object ResultFile {
             append("      \"frontend\": \"app\"\n")
             append("    },\n")
             append("    \"device\": {\n")
+            append("      \"id\": ").append(str(deviceId)).append(",\n")
             append("      \"manufacturer\": ").append(str(Build.MANUFACTURER)).append(",\n")
             append("      \"model\": ").append(str(Build.MODEL)).append(",\n")
             append("      \"color\": ").append(str(samsungColorCode())).append(",\n")
@@ -237,6 +252,10 @@ object ResultFile {
             append("      \"os\": ").append(str("Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")).append(",\n")
             append("      \"gpu\": ").append(str(r.gpuName)).append("\n")
             append("    },\n")
+            val soc = if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL.takeIf { it != Build.UNKNOWN } ?: "" else ""
+            val board = listOf(Build.MANUFACTURER.replaceFirstChar { it.uppercase() }, Build.BOARD, soc.takeIf { it != Build.BOARD } ?: "")
+                .filter { it.isNotBlank() }.joinToString(" ")
+            append("    \"system\": ").append(BenchmarkNative.systemDetails(board, Build.BOOTLOADER)).append(",\n")
             append("    \"scoreVersion\": ").append(str(r.scoreVersion)).append(",\n")
             if (r.api != null) append("    \"api\": ").append(str(r.api)).append(",\n")
             append("    \"scores\": {")

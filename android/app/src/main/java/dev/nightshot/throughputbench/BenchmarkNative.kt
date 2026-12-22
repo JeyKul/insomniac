@@ -57,6 +57,9 @@ object BenchmarkNative {
     /** Result-file proof: fixed-iteration workload checksums for [seed] (see insomniac.h). */
     external fun resultProof(seed: String): String
 
+    /** The "system" object for result files (CPU, topology, caches, RAM, board, features). */
+    external fun systemDetails(board: String, firmware: String): String
+
     /** Dependent random pointer-chase latency over [bytes] on [targetCpu]. */
     external fun runLatencyPoint(targetCpu: Int, bytes: Long): String
 }

@@ -3,6 +3,7 @@
 #pragma once
 #include "insomniac/insomniac.h"
 #include "insomniac_frontend.hpp"
+#include "insomniac_sysinfo.hpp"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#ifndef RRF_SUBKEY_WOW6464KEY
+#define RRF_SUBKEY_WOW6464KEY 0x00010000
+#endif
 #endif
 
 namespace insfe {
@@ -107,6 +111,7 @@ inline std::string read_first_line(const char* path, const char* key) {
 
 struct SystemDescription {
     std::string manufacturer, model, cpu, os;
+    std::string id;  // anonymous device ID: hash of the OS machine ID, never the ID itself
     int cores = 0;
 };
 
@@ -126,6 +131,14 @@ inline SystemDescription describe_system() {
                                                                                                          : std::string();
     };
     d.manufacturer = reg("HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemManufacturer");
+    std::string machine;
+    {
+        char b[128] = {};
+        DWORD s = sizeof(b);
+        if (RegGetValueA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Cryptography", "MachineGuid",
+                         RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, b, &s) == ERROR_SUCCESS)
+            machine = b;
+    }
     d.model = reg("HARDWARE\\DESCRIPTION\\System\\BIOS", "SystemProductName");
     d.os = reg("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "ProductName");
     const std::string build = reg("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuild");
@@ -137,7 +150,20 @@ inline SystemDescription describe_system() {
     std::ifstream vendor("/sys/class/dmi/id/sys_vendor"), product("/sys/class/dmi/id/product_name");
     std::getline(vendor, d.manufacturer);
     std::getline(product, d.model);
+    if (d.model.empty()) {  // ARM boards and phones: the device tree names the device
+        std::ifstream dt("/sys/firmware/devicetree/base/model");
+        std::getline(dt, d.model, '\0');
+    }
+    std::string machine;
+    for (const char* path : {"/etc/machine-id", "/var/lib/dbus/machine-id"}) {
+        std::ifstream f(path);
+        if (std::getline(f, machine) && !machine.empty()) break;
+    }
+#else
+    std::string machine;
 #endif
+    // Lets the results site keep two people's identical PCs apart; stable until the OS is reinstalled.
+    if (!machine.empty()) d.id = sha256_hex("insomniac-device/1|" + machine).substr(0, 16);
     for (char& c : d.cpu)
         if (c == '\t') c = ' ';
     while (!d.cpu.empty() && d.cpu.back() == ' ') d.cpu.pop_back();
@@ -192,7 +218,9 @@ struct ResultFile {
     std::vector<std::pair<std::string, double>> settings;
 
     std::string payload_text() const {
-        const SystemDescription sys = describe_system();
+        SystemDescription sys = describe_system();
+        const SystemDetails details = collect_system_details();
+        if (sys.cpu.empty()) sys.cpu = details.cpuName;  // ARM: no "model name" in /proc/cpuinfo
         std::ostringstream o;
         o << "{\n"
           << "    \"kind\": " << json_str(kind) << ",\n"
@@ -207,6 +235,7 @@ struct ResultFile {
           << "      \"frontend\": " << json_str(frontend) << "\n"
           << "    },\n"
           << "    \"device\": {\n"
+          << "      \"id\": " << json_str(sys.id) << ",\n"
           << "      \"manufacturer\": " << json_str(sys.manufacturer) << ",\n"
           << "      \"model\": " << json_str(sys.model) << ",\n"
           << "      \"soc\": \"\",\n"
@@ -215,6 +244,7 @@ struct ResultFile {
           << "      \"os\": " << json_str(sys.os) << ",\n"
           << "      \"gpu\": " << json_str(gpuName) << "\n"
           << "    },\n"
+          << "    \"system\": " << system_json(details, "    ") << ",\n"
           << "    \"scoreVersion\": " << json_str(scoreVersion) << ",\n";
         if (!api.empty()) o << "    \"api\": " << json_str(api) << ",\n";
         o << "    \"scores\": {";
