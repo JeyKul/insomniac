@@ -2,7 +2,7 @@
 // lives in the shared engine (core/); this file only marshals strings.
 #include <jni.h>
 #include "insomniac/insomniac.h"
-#include "insomniac_sysinfo.hpp"
+#include "../../../../../frontend/insomniac_sysinfo.hpp"  // relative: tools/ and tests/ include this file
 #ifdef __ANDROID__
 #include <android/native_window_jni.h>
 #include "insomniac/insomniac_gpu.h"
